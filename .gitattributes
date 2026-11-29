@@ -4,3 +4,4 @@ tests/fixtures/* text eol=lf
 *.lex text eol=lf
 *.ast text eol=lf
 *.sym text eol=lf
+*.ir text eol=lf

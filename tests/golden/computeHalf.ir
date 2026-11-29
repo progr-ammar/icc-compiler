@@ -1,0 +1,10 @@
+@FORMAT | ICC_IR | v1.0
+@SOURCE | computeHalf.citu
+@TOTAL_IR_INSTRS | 5
+# IR_ID | OPCODE | DATA_TYPE | DEST | ARG1 | ARG2 | AST_NODE_ID | COMMENT
+0 | FUNC_BEGIN | uint32 | fn:computeHalf | @NONE | @NONE | 1 | fn uint32 computeHalf
+1 | DIV | uint32 | %t0 | sym:0:base | lit:2 | 9 | base / 2
+2 | ASSIGN | uint32 | sym:1:res | %t0 | @NONE | 7 | res medalo base / 2
+3 | RET | uint32 | @NONE | sym:1:res | @NONE | 12 | wapis res
+4 | FUNC_END | uint32 | fn:computeHalf | @NONE | @NONE | 1 | end fn computeHalf
+@END_FILE

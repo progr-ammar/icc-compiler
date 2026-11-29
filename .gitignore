@@ -18,6 +18,7 @@ bin/*
 !tests/golden/*.lex
 !tests/golden/*.ast
 !tests/golden/*.sym
+!tests/golden/*.ir
 
 # Internal handoff notes (not part of submissions)
 doc/IMPLEMENTATION_STATUS.md

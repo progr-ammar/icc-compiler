@@ -30,15 +30,18 @@ OUTDIR  := $(BUILD)/integration
 #   Phase 2: lexer, .lex I/O, LL(1) parser, .ast I/O
 #   Phase 3 Stage 3A: symbol-table schema and .sym I/O
 #   Phase 3 Stage 3B: semantic analyzer
+#   Phase 4 Stage 4A: target-neutral IR schema and .ir / .opt1.ir I/O
 LIB_SRCS := src/lexer.cpp src/lex_writer.cpp src/lex_reader.cpp \
             src/ast_schema.cpp src/parser.cpp src/ast_writer.cpp src/ast_reader.cpp \
             src/sym_schema.cpp src/sym_writer.cpp src/sym_reader.cpp \
-            src/semantic_analyzer.cpp
+            src/semantic_analyzer.cpp \
+            src/ir_schema.cpp src/ir_writer.cpp src/ir_reader.cpp
 LIB_OBJS := $(LIB_SRCS:src/%.cpp=$(OBJDIR)/%.o)
 MAIN_OBJ := $(OBJDIR)/main.o
 
 UNIT_TESTS := test_lexer test_lex_writer test_lex_reader test_parser \
-              test_sym_writer test_sym_reader test_semantic
+              test_sym_writer test_sym_reader test_semantic \
+              test_ir_writer test_ir_reader
 UNIT_BINS  := $(UNIT_TESTS:%=$(BUILD)/%$(EXE))
 INTEG_BIN  := $(BUILD)/test_integration$(EXE)
 
@@ -70,7 +73,8 @@ $(BUILD)/test_%$(EXE): $(OBJDIR)/test_%.o $(LIB_OBJS)
 tests: $(UNIT_BINS) $(INTEG_BIN)
 
 # Unit suites read examples/ and tests/ relative to the repo root; Phase 2/3A suites
-# write scratch files under bin/, test_semantic under build/test_semantic/.
+# write scratch files under bin/, test_semantic under build/test_semantic/, and the
+# IR suites under build/test_ir/.
 test: $(UNIT_BINS) | $(BINDIR)
 	@status=0; for t in $(UNIT_BINS); do echo ""; echo ">>> $$t"; ./$$t || status=1; done; \
 	echo ""; if [ $$status -eq 0 ]; then echo "ALL UNIT SUITES PASSED"; else echo "UNIT SUITE FAILURES"; fi; \

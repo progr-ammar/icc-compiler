@@ -1,0 +1,8 @@
+@FORMAT | ICC_OPT1_IR | v1.0
+@SOURCE | audit_module.citu
+@TOTAL_IR_INSTRS | 3
+# IR_ID | OPCODE | DATA_TYPE | DEST | ARG1 | ARG2 | AST_NODE_ID | COMMENT
+0 | FUNC_BEGIN | khali | fn:auditRecord | @NONE | @NONE | 1 | fn khali auditRecord
+1 | RET_VOID | khali | @NONE | @NONE | @NONE | 19 | wapis khali
+2 | FUNC_END | khali | fn:auditRecord | @NONE | @NONE | 1 | end fn auditRecord
+@END_FILE

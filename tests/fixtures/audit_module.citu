@@ -1,0 +1,7 @@
+fn khali auditRecord ( int32 currentMarks ) shro
+    int32 margin
+    agar ( currentMarks != 100 ) shro
+        margin medalo 100 - currentMarks
+    khtm
+    wapis khali
+khtm

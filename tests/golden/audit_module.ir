@@ -1,0 +1,13 @@
+@FORMAT | ICC_IR | v1.0
+@SOURCE | audit_module.citu
+@TOTAL_IR_INSTRS | 8
+# IR_ID | OPCODE | DATA_TYPE | DEST | ARG1 | ARG2 | AST_NODE_ID | COMMENT
+0 | FUNC_BEGIN | khali | fn:auditRecord | @NONE | @NONE | 1 | fn khali auditRecord
+1 | CMP_NE | int32 | %t0 | sym:0:currentMarks | lit:100 | 8 | currentMarks != 100 (operands int32, result BOOL_COND)
+2 | JMP_FALSE | BOOL_COND | lbl:L_ENDIF_1 | %t0 | @NONE | 7 | jump if %25t0 is false
+3 | SUB | int32 | %t1 | lit:100 | sym:0:currentMarks | 16 | 100 - currentMarks
+4 | ASSIGN | int32 | sym:1:margin | %t1 | @NONE | 14 | dead store to margin
+5 | LABEL | @NONE | lbl:L_ENDIF_1 | @NONE | @NONE | 7 | end agar block
+6 | RET_VOID | khali | @NONE | @NONE | @NONE | 19 | wapis khali
+7 | FUNC_END | khali | fn:auditRecord | @NONE | @NONE | 1 | end fn auditRecord
+@END_FILE
