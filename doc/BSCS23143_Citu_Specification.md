@@ -3,10 +3,10 @@
 - **Course:** Compiler Construction
 - **Compiler Name:** `icc` (ITU Compiler Collection)
 - **Source Language:** Citu (`C2`)
-- **Student ID:** `<YOUR_STUDENT_ID>`
-- **Git Repository URL:** `<YOUR_GIT_REPO_URL>`
-- **Submission Commit Hash:** `<YOUR_COMMIT_HASH>`
-- **Document Version:** `v1.4` (Final Audited Phase 1 Specification; supersedes v1.3)
+- **Student ID:** `BSCS23143`
+- **Git Repository URL:** `https://github.com/progr-ammar/icc-compiler`
+- **Phase 3 Implementation Baseline Commit:** `0b1988da89be3cbbd043d0b647c42a3d29023845` (`0b1988d`, verified with `git log`). This is the last code commit of Phases 1–3 on `main`; it is **not** the latest repository commit, because this document's own revisions and any later stages are committed after it.
+- **Document Version:** `v1.4` (Final Audited Phase 1 Specification; supersedes v1.3). Post-Phase-3 maintenance edits: Decision C1 locked (Sections 1.3–1.4), Phase 3 implementation resolutions recorded (Section 5.4), `LINE_NUM` rule clarified (Section 4.2-C), repository metadata and layout corrected (Section 6).
 
 ---
 
@@ -29,19 +29,19 @@ The **ITU Compiler Collection (`icc`)** is a multi-phase compiler written in C++
 3. **Writer (Serializer):** Serializes the output data structures into a new stage-specific intermediate file on disk and closes the file stream. No phase passes C++ objects, pointers, or containers in RAM to another phase, and no phase overwrites a predecessor's output file in place.
 
 ### 1.2 Engineering Status Matrix
-The table below distinguishes what is specified in this document, what was checked during the final audit, and what remains unimplemented and untested pending later project milestones. "Audit-checked" means the claim was re-derived or machine-checked from this document's own text (grammar, sample programs, example files); it does **not** mean the compiler has been implemented or tested.
+The table below distinguishes what is specified in this document, what was checked during the final audit, and what remains unimplemented and untested pending later project milestones. "Audit-checked" means the claim was re-derived or machine-checked from this document's own text (grammar, sample programs, example files); it does **not** mean the compiler has been implemented or tested. The "Implemented in C++?" and "Tested?" columns of the Phase 1–3 rows were updated after the Phase 3 implementation baseline commit `0b1988d` (Section 6.1); the "Scheduled Milestone" column is unchanged.
 
 | Component / Deliverable | Specified? | Audit Status | Implemented in C++? | Tested? | Scheduled Milestone |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Citu Lexical Rules (33 Terminals)** | Yes | Reviewed by inspection against the grammar and samples | Not in this project's code base (earlier assignment work was a different language subset; unverifiable here) | Not Yet Tested | Phase 1 (Nov 15) / Phase 2 (Nov 18) |
-| **77-Rule CFG & 39 × 33 LL(1) Parsing Table** | Yes | FIRST/FOLLOW sets and table recomputed from the 77 productions: 186 populated cells, 0 conflicts | Not in this project's code base (earlier assignment parser covered a smaller rule subset; unverifiable here) | Not Yet Tested | Phase 1 (Nov 15) / Phase 2 (Nov 18) |
-| **Three Sample Programs (`prog1`–`prog3`)** | Yes | Each program accepted by a table-driven LL(1) parse of the 77-rule grammar; token and AST-node counts recomputed (Section 2); type rules checked by hand | Yes (`.citu` source files) | Manual trace only | Phase 1 (Nov 15) |
-| **C++ Data Structures & File Schemas** | Yes | Schema cross-check of every serialized field against the C++ structures; example files record-count checked | Not Yet Implemented | Not Yet Tested | Phase 1 (Nov 15), coded in Phases 2–8 |
-| **Phase 2: Citu Lexer & LL(1) Parser + AST** | Yes | Design audited only | Not Yet Implemented | Not Yet Tested | Phase 2 (Due Nov 18) |
-| **Phase 3: Two-Pass Semantic Analyzer (`.sym`)** | Yes | Design audited only | Not Yet Implemented | Not Yet Tested | Phase 3 (Due Nov 23) |
+| **Citu Lexical Rules (33 Terminals)** | Yes | Reviewed by inspection against the grammar and samples | Yes (`Lexer`, `LexWriter`, `LexReader`; Phase 2) | Yes: `tests/test_lexer.cpp`, `tests/test_lex_writer.cpp`, `tests/test_lex_reader.cpp`, golden `min_return.lex` | Phase 1 (Nov 15) / Phase 2 (Nov 18) |
+| **77-Rule CFG & 39 × 33 LL(1) Parsing Table** | Yes | FIRST/FOLLOW sets and table recomputed from the 77 productions: 186 populated cells, 0 conflicts | Yes (table-driven LL(1) `Parser`; Phase 2) | Yes: `tests/test_parser.cpp` checks all 39 rows, the 186 populated cells and every rule | Phase 1 (Nov 15) / Phase 2 (Nov 18) |
+| **Three Sample Programs (`prog1`–`prog3`)** | Yes | Each program accepted by a table-driven LL(1) parse of the 77-rule grammar; token and AST-node counts recomputed (Section 2); type rules checked by hand | Yes (`.citu` source files) | Yes: lexed, parsed and semantically analyzed by `icc` in the unit and integration tests; the Section 2 token and AST-node counts are verified | Phase 1 (Nov 15) |
+| **C++ Data Structures & File Schemas** | Yes | Schema cross-check of every serialized field against the C++ structures; example files record-count checked | Partly: `Token`, `ASTNode` and the Section 4.1 symbol-table structures with the `.lex`, `.ast` and `.sym` Readers/Writers (Phases 2–3); IR and assembly structures not yet | Yes for `.lex`, `.ast` and `.sym` (golden files of Sections 5.2–5.4 reproduced byte-for-byte) | Phase 1 (Nov 15), coded in Phases 2–8 |
+| **Phase 2: Citu Lexer & LL(1) Parser + AST** | Yes | Design audited; implementation verified | Yes (`Lexer`, `LexWriter`/`LexReader`, `Parser`, `AstWriter`/`AstReader`, `icc` CLI) | Yes: unit suites and the CLI integration test | Phase 2 (Due Nov 18) |
+| **Phase 3: Two-Pass Semantic Analyzer (`.sym`)** | Yes | Design audited; implementation verified; resolutions recorded in Section 5.4 | Yes (`SemanticAnalyzer`, `SymWriter`/`SymReader`, cross-file `.sym` imports, `icc` CLI `.sym` stage) | Yes: `tests/test_sym_writer.cpp`, `tests/test_sym_reader.cpp`, `tests/test_semantic.cpp` (every `SEMANTIC_ERROR_*` code), CLI integration test | Phase 3 (Due Nov 23) |
 | **Phase 4: CodeGen 1 (1-to-1 Translation)** | Yes | Design audited only; assembly examples hand-checked, not assembled | Not Yet Implemented | Not Yet Tested | Phase 4 (Due Nov 29) |
 | **Phase 5: CodeGen 2 (Refined Addressing)** | Yes | Design audited only | Not Yet Implemented | Not Yet Tested | Phase 5 (Due Dec 2) |
-| **Phase 6: Optimizer 1 (Hardware-Independent)** | Yes (placement provisional, Section 1.4) | Design audited only | Not Yet Implemented | Not Yet Tested | Phase 6 (Due Dec 9) |
+| **Phase 6: Optimizer 1 (Hardware-Independent)** | Yes (placement locked to Option A, Section 1.4) | Design audited only | Not Yet Implemented | Not Yet Tested | Phase 6 (Due Dec 9) |
 | **Phase 7: Optimizer 2 (x86 Hardware-Specific)** | Yes | Design audited only | Not Yet Implemented | Not Yet Tested | Phase 7 (Due Dec 9) |
 | **Phase 8: Multi-File Linker & `.exe` Builder** | Yes | Design audited only; the NASM and MinGW-w64 command sequence has **not** been executed | Not Yet Implemented | Not Yet Tested | Phase 8 (Due Dec 13/20; exact date unconfirmed) |
 
@@ -69,7 +69,7 @@ The three groups below are kept strictly separate. The professor-mandated list i
 #### C. Genuinely Instructor-Dependent Decisions (unresolved; do not treat as confirmed)
 | # | Decision | Status in this document |
 | :--- | :--- | :--- |
-| C1 | **Placement of Optimizer 1** (hardware-independent): before CodeGen 1 on a target-neutral IR (Option A) or after CodeGen 2 on assembly (Option B) | Both options fully specified; see Section 1.4 |
+| C1 | **Placement of Optimizer 1** (hardware-independent): before CodeGen 1 on a target-neutral IR (Option A) or after CodeGen 2 on assembly (Option B) | **Resolved: locked to Option A (target-neutral IR)**; see Section 1.4 |
 | C2 | Whether the course permits an external assembler and linker (`nasm` + MinGW-w64) for the final `.exe`, or expects `icc` itself to emit the PE32 image | Specified with external tools; **unconfirmed** |
 | C3 | Whether 32-bit x86 / NASM / Windows is the required target (the CLI example `app.exe` implies Windows; the CPU and assembler are ICC choices) | Specified as 32-bit x86 NASM; **unconfirmed** |
 | C4 | Exact due date of Phase 8 (`Dec 13` or `Dec 20`) | Left as `Dec 13/20` |
@@ -89,6 +89,7 @@ The classroom milestone schedule lists **CodeGen 1** (Nov 29) and **CodeGen 2** 
   - *Advantages:* matches the milestone dates one-to-one and needs no IR format.
   - *Costs:* `.cg2.asm` already contains x86 instructions (`mov`, `eax`, `[ebp - 4]`), so Optimizer 1 is **not truly hardware-independent**. Splitting an instruction into pipe-delimited columns does not make it target-neutral. Dataflow optimizations are still possible because Citu has no pointers or globals (every stack slot is named in `; @MEM_SYM`), but they are performed on x86 text.
 - **Common to both options:** the file formats for `.ir`/`.opt1.ir` (Section 5.5) and for all assembly stages including `.opt1.asm` (Section 5.6) are specified in full, so the pipeline can be locked to either option on instructor confirmation. The worked examples in Sections 5.5 and 5.6 follow Option A.
+- **Decision C1 — LOCKED to Option A (target-neutral IR).** The pipeline is `.ast` + `.sym` $\rightarrow$ **IR Builder** (`.ir`) $\rightarrow$ **Optimizer 1** (Phase 6, `.opt1.ir`) $\rightarrow$ **CodeGen 1** (`.cg1.asm`) $\rightarrow$ **CodeGen 2** (`.cg2.asm`) $\rightarrow$ **Optimizer 2** (Phase 7, `.opt2.asm`) $\rightarrow$ **Linker** (Phase 8). Until Optimizer 1 exists, CodeGen 1 reads `.ir`; afterwards it reads `.opt1.ir` (same format, tag `ICC_OPT1_IR`). The IR Builder is delivered with Phase 4 together with CodeGen 1. Option B and the `.opt1.asm` stage are not used; their descriptions are retained for reference only.
 
 ---
 
@@ -697,7 +698,7 @@ During Phase 2 AST construction, the following concrete parse-tree artifacts are
 *(`<EXPR>` denotes any expression node kind: `BIN_EXPR`, `FUNC_CALL_EXPR`, `FIELD_ACCESS`, `VAR_REF`, `INT_LIT`, or `CHAR_LIT`.)*
 
 #### C. `LINE_NUM` Rule for AST Nodes
-A node's `LINE_NUM` is the line of its defining token (`struct`, `fn`, the type keyword or identifier of a declaration, the operator of `BIN_EXPR`/`REL_EXPR`, the identifier of a reference or call, the literal token, `jabtak`, `agar`, `wapis`, or `khali`). `PROG` takes the line of the first token of the file; `BLOCK_CST` takes the line of its `shro`; `DECL_LIST` and `STMT_LIST` take the line of their first child, or, when empty, the line of the enclosing `shro`.
+A node's `LINE_NUM` is the line of its defining token (`struct`, `fn`, the type keyword or identifier of a declaration, the operator of `BIN_EXPR`/`REL_EXPR`, the identifier of a reference or call, the literal token, `jabtak`, `agar`, `wapis`, or `khali`). `PROG` takes the line of the first token of the file; `BLOCK_CST` takes the line of its `shro`; `DECL_LIST` and `STMT_LIST` take the line of their first child, or, when empty, the line of the enclosing `shro`. `ASSIGN_STMT` takes the line of its `medalo` token, and `FIELD_ACCESS` takes the line of its `.` token (in both assignment targets and expressions); the base `VAR_REF` of a field access keeps the line of its identifier.
 
 ---
 
@@ -725,7 +726,7 @@ A node's `LINE_NUM` is the line of its defining token (`struct`, `fn`, the type 
 
 ### 5.2 Format 1: `<prog>.lex` (Lexer Output)
 
-- **Written By:** Phase 2 Lexer (`LexWriter`). **Read By:** Phase 2 Parser (`LexReader`).
+- **Written By:** Phase 2 Lexer (`LexWriter`). **Read By:** Phase 2 Parser (`LexReader`), and Phase 3 Semantic Analyzer (`LexReader`, solely to recover the `khtm` line of each block for `@SCOPE_DEF` `LINE_END`; see Section 5.4, Phase 3 Implementation Resolutions).
 - **Counted Record Schema (7 fields, `TOKEN_INDEX` `0 .. N-1`):**
   `TOKEN_INDEX | LINE_NUM | COL_NUM | TERMINAL | CATEGORY | LEXEME | PARSED_INT_VAL`
 - **`LexReader` Validation Protocol:**
@@ -879,6 +880,13 @@ A node's `LINE_NUM` is the line of its defining token (`struct`, `fn`, the type 
   @END_FILE
   ```
 
+#### Phase 3 Implementation Resolutions
+The four points below were not fully specified by this document. They are recorded here as the conservative resolutions adopted by the Phase 3 implementation; none of them changes which programs are accepted.
+1. **Block-end lines (`LINE_END`):** `.ast` stores only the `shro` line of a `BLOCK_CST`, not its `khtm` line. Phase 3 therefore also reads the matching `<prog>.lex` through `LexReader` (a disk file, so file-system decoupling is preserved). Non-struct `shro`/`khtm` pairs (a `shro` preceded by `struct ID` opens a `STRUCT_DEF` and is skipped) are matched to the `BLOCK_CST` nodes in pre-order; each pair's `shro` line must equal the node's `LINE_NUM` and the `.lex` and `.ast` `@SOURCE` values must agree, otherwise Phase 3 halts with `FATAL_IO_INVARIANT_VIOLATION`.
+2. **Scope paths:** the root scope of a function is the function name. Every nested block is named `<parent>.<kind>_<k>`, where `<kind>` is `agar` (then-branch), `magar` (else-branch), `jabtak` (loop body), or `shro` (standalone block statement), and `<k>` is a 1-based counter of blocks of that kind directly under the same parent scope, in source order (e.g. `main.agar_1`, `main.magar_1`, `main.agar_1.jabtak_1`, `main.shro_1.shro_1`). Parameters belong to the function's root scope.
+3. **Struct variable used as a condition:** a struct-typed variable used as a bare condition (`agar ( s )`) reports `SEMANTIC_ERROR_STRUCT_VALUE_USE` (Section 3.4 rule 5, Structs), which takes priority over `SEMANTIC_ERROR_BAD_CONDITION_TYPE` (rule 4); `BAD_CONDITION_TYPE` remains the code for a bare `char` condition.
+4. **Return diagnostics:** every `wapis` whose form or type does not match the function's `RET_TYPE`, including the final top-level one, reports `SEMANTIC_ERROR_RETURN_TYPE_MISMATCH` at the `wapis` line. `SEMANTIC_ERROR_MISSING_RETURN` is reported only when the function's top-level `SLIST` is empty or does not end with a `wapis` statement, at the line of the function's closing `khtm`.
+
 ---
 
 ### 5.5 Format 4: `<prog>.ir` and `<prog>.opt1.ir` (Target-Neutral IR; Option A)
@@ -962,7 +970,7 @@ Constant folding and propagation (with the width/sign-exact truncation of Sectio
   # IR_ID | OPCODE | DATA_TYPE | DEST | ARG1 | ARG2 | AST_NODE_ID | COMMENT
   0 | FUNC_BEGIN | khali | fn:auditRecord | @NONE | @NONE | 1 | fn khali auditRecord
   1 | CMP_NE | int32 | %t0 | sym:0:currentMarks | lit:100 | 8 | currentMarks != 100 (operands int32, result BOOL_COND)
-  2 | JMP_FALSE | BOOL_COND | lbl:L_ENDIF_1 | %t0 | @NONE | 7 | jump if %t0 is false
+  2 | JMP_FALSE | BOOL_COND | lbl:L_ENDIF_1 | %t0 | @NONE | 7 | jump if %25t0 is false
   3 | SUB | int32 | %t1 | lit:100 | sym:0:currentMarks | 16 | 100 - currentMarks
   4 | ASSIGN | int32 | sym:1:margin | %t1 | @NONE | 14 | dead store to margin
   5 | LABEL | @NONE | lbl:L_ENDIF_1 | @NONE | @NONE | 7 | end agar block
@@ -970,6 +978,8 @@ Constant folding and propagation (with the width/sign-exact truncation of Sectio
   7 | FUNC_END | khali | fn:auditRecord | @NONE | @NONE | 1 | end fn auditRecord
   @END_FILE
   ```
+  `COMMENT` is a Class A field (Section 5.1), so the `%` of instruction 2's comment is serialized as `%25`: the line stores `jump if %25t0 is false`, which `IrReader` decodes to the comment text `jump if %t0 is false`. (An unescaped `%t0` in a `COMMENT` would be rejected with `FATAL_IO_MALFORMED_ESCAPE`.)
+
   After Optimizer 1: `margin` is written (instruction 4) and never read, so the dead `ASSIGN` and its pure temporary computation `SUB` are removed; `%t0` then only feeds a branch whose both outcomes are empty, so the pure `CMP_NE`, the `JMP_FALSE` and the `LABEL` are removed too. The result is semantically identical (no observable effect was removed):
   ```text
   @FORMAT | ICC_OPT1_IR | v1.0
@@ -1173,29 +1183,32 @@ If the linker cannot find `libkernel32.a`, add `-L<mingw-w64 i686 lib directory>
 ## 6. Requirement 5: Git Repository & Directory Structure
 
 ### 6.1 Repository & Submission Metadata
-- **Student ID:** `<YOUR_STUDENT_ID>`
-- **Git Repository URL:** `<YOUR_GIT_REPO_URL>`
-- **Submission Commit Hash:** `<YOUR_COMMIT_HASH>`
+- **Student ID:** `BSCS23143`
+- **Git Repository URL:** `https://github.com/progr-ammar/icc-compiler`
+- **Phase 3 Implementation Baseline Commit:** `0b1988da89be3cbbd043d0b647c42a3d29023845` (`0b1988d`; the last code commit of Phases 1–3, not the latest repository commit)
 - **Required Collaborators:**
   - `umarsuleman@gmail.com` (Instructor)
   - `mscs24052@itu.edu.pk` (Teaching Assistant)
 
-### 6.2 Planned Repository Layout
-The layout below is the intended structure; the committed repository must match it (or this section must be edited to match the repository) before submission.
+### 6.2 Repository Layout
+The layout below is the structure of the committed repository.
 ```text
 icc-compiler/
-├── .gitignore                          # Excludes compiled binaries (*.exe, *.obj, *.o) from version control
+├── .gitignore                          # Excludes build output, generated intermediate files and binaries
+├── .gitattributes                      # Forces LF line endings on the Makefile, fixtures, golden and intermediate files
 ├── Makefile                            # Build configuration for compiling icc modules with g++
 ├── README.md                           # Project overview, build instructions, and CLI usage guide
 ├── doc/
-│   └── Citu_Phase1_Specification.md    # Complete Phase 1 Technical Specification
+│   └── BSCS23143_Citu_Specification.md # Complete Phase 1 Technical Specification
 ├── examples/
 │   ├── prog1_geometry.citu             # Sample Program 1 (Structs, functions, loops, if-else)
 │   ├── prog2_payroll.citu              # Sample Program 2 (16/32-bit types, single '=', nested scopes)
 │   └── prog3_grades.citu               # Sample Program 3 (Unsigned char, khali procedures, relational ops)
-├── tests/                              # Positive and negative test cases for lexical, syntax, and semantic checks
+├── tests/                              # Unit and integration test suites (positive and negative cases)
+│   ├── fixtures/                       # Citu input programs used by the tests
+│   └── golden/                         # Golden intermediate files copied verbatim from this specification
 ├── include/                            # C++ Header files (.h) for Token, ASTNode, SymbolTable, IR, AsmRecord
-├── src/                                # C++ Source files (.cpp) for each compiler phase
-├── lib/                                # Reader/Writer serializer modules
-└── bin/                                # Compiled binaries (icc.exe)
+├── src/                                # C++ Source files (.cpp) for each compiler phase, including the Reader/Writer serializer modules
+├── bin/                                # Compiled binaries (icc.exe)
+└── build/                              # Generated by make: object files, test executables and test output (not committed)
 ```
