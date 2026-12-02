@@ -1,9 +1,9 @@
-# ICC (ITU Compiler Collection) — Phases 2-3 and Phase 4 Stage 4B build
+# ICC (ITU Compiler Collection) — Phases 2-4 build (front end, IR Builder, CodeGen 1)
 #
 #   make              build bin/icc (the CLI)
 #   make tests        build all unit-test executables into build/
 #   make test         build and run all unit-test suites
-#   make integration  run bin/icc on the samples and verify the .lex/.ast/.sym/.ir it writes
+#   make integration  run bin/icc on the samples and verify the .lex/.ast/.sym/.ir/.cg1.asm it writes
 #   make check        test + integration
 #   make clean        remove build/ and generated binaries
 #
@@ -32,18 +32,21 @@ OUTDIR  := $(BUILD)/integration
 #   Phase 3 Stage 3B: semantic analyzer
 #   Phase 4 Stage 4A: target-neutral IR schema and .ir / .opt1.ir I/O
 #   Phase 4 Stage 4B: IR Builder (.ast + .sym -> .ir)
+#   Phase 4 Stage 4C: structured-assembly schema and .asm I/O, CodeGen 1 (.ir + .sym -> .cg1.asm)
 LIB_SRCS := src/lexer.cpp src/lex_writer.cpp src/lex_reader.cpp \
             src/ast_schema.cpp src/parser.cpp src/ast_writer.cpp src/ast_reader.cpp \
             src/sym_schema.cpp src/sym_writer.cpp src/sym_reader.cpp \
             src/semantic_analyzer.cpp \
             src/ir_schema.cpp src/ir_writer.cpp src/ir_reader.cpp \
-            src/ir_builder.cpp
+            src/ir_builder.cpp \
+            src/asm_schema.cpp src/asm_writer.cpp src/asm_reader.cpp src/codegen1.cpp
 LIB_OBJS := $(LIB_SRCS:src/%.cpp=$(OBJDIR)/%.o)
 MAIN_OBJ := $(OBJDIR)/main.o
 
 UNIT_TESTS := test_lexer test_lex_writer test_lex_reader test_parser \
               test_sym_writer test_sym_reader test_semantic \
-              test_ir_writer test_ir_reader test_ir_builder
+              test_ir_writer test_ir_reader test_ir_builder \
+              test_asm_io test_codegen1
 UNIT_BINS  := $(UNIT_TESTS:%=$(BUILD)/%$(EXE))
 INTEG_BIN  := $(BUILD)/test_integration$(EXE)
 
@@ -76,7 +79,8 @@ tests: $(UNIT_BINS) $(INTEG_BIN)
 
 # Unit suites read examples/ and tests/ relative to the repo root; Phase 2/3A suites
 # write scratch files under bin/, test_semantic under build/test_semantic/, the
-# IR I/O suites under build/test_ir/ and test_ir_builder under build/test_ir_builder/.
+# IR I/O suites under build/test_ir/, test_ir_builder under build/test_ir_builder/,
+# test_asm_io under build/test_asm_io/ and test_codegen1 under build/test_codegen1/.
 test: $(UNIT_BINS) | $(BINDIR)
 	@status=0; for t in $(UNIT_BINS); do echo ""; echo ">>> $$t"; ./$$t || status=1; done; \
 	echo ""; if [ $$status -eq 0 ]; then echo "ALL UNIT SUITES PASSED"; else echo "UNIT SUITE FAILURES"; fi; \
@@ -95,25 +99,29 @@ integration: $(ICC) $(INTEG_BIN)
 	  else echo "  FAIL: bad_lexical exit=$$s"; exit 1; fi
 	@./$(ICC) -q -d $(NEGDIR) tests/fixtures/bad_syntax.citu; s=$$?; \
 	  if [ $$s -eq 1 ] && [ -f $(NEGDIR)/bad_syntax.lex ] && [ ! -f $(NEGDIR)/bad_syntax.ast ] && \
-	  [ ! -f $(NEGDIR)/bad_syntax.sym ] && [ ! -f $(NEGDIR)/bad_syntax.ir ]; then echo "  OK: syntax error -> exit 1, .lex kept, no .ast/.sym/.ir"; \
+	  [ ! -f $(NEGDIR)/bad_syntax.sym ] && [ ! -f $(NEGDIR)/bad_syntax.ir ] && [ ! -f $(NEGDIR)/bad_syntax.cg1.asm ]; then \
+	  echo "  OK: syntax error -> exit 1, .lex kept, no .ast/.sym/.ir/.cg1.asm"; \
 	  else echo "  FAIL: bad_syntax exit=$$s"; exit 1; fi
 	@./$(ICC) -q -d $(NEGDIR) tests/fixtures/bad_semantic.citu 2>$(NEGDIR)/sema1.err; s=$$?; \
 	  if [ $$s -eq 1 ] && grep -q "SEMANTIC_ERROR_UNDECLARED_IDENTIFIER in bad_semantic.citu at Line 3" $(NEGDIR)/sema1.err && \
 	  [ -f $(NEGDIR)/bad_semantic.lex ] && [ -f $(NEGDIR)/bad_semantic.ast ] && [ ! -f $(NEGDIR)/bad_semantic.sym ] && \
-	  [ ! -f $(NEGDIR)/bad_semantic.sym.tmp ] && [ ! -f $(NEGDIR)/bad_semantic.ir ] && [ ! -f $(NEGDIR)/bad_semantic.ir.tmp ]; then \
-	  echo "  OK: semantic error -> exit 1, diagnostic printed, .lex/.ast kept, no .sym/.ir"; \
+	  [ ! -f $(NEGDIR)/bad_semantic.sym.tmp ] && [ ! -f $(NEGDIR)/bad_semantic.ir ] && [ ! -f $(NEGDIR)/bad_semantic.ir.tmp ] && \
+	  [ ! -f $(NEGDIR)/bad_semantic.cg1.asm ] && [ ! -f $(NEGDIR)/bad_semantic.cg1.asm.tmp ]; then \
+	  echo "  OK: semantic error -> exit 1, diagnostic printed, .lex/.ast kept, no .sym/.ir/.cg1.asm"; \
 	  else echo "  FAIL: bad_semantic exit=$$s"; cat $(NEGDIR)/sema1.err; exit 1; fi
 	@printf "PRE-EXISTING SYM\n" > $(NEGDIR)/bad_semantic.sym; printf "PRE-EXISTING IR\n" > $(NEGDIR)/bad_semantic.ir; \
+	  printf "PRE-EXISTING ASM\n" > $(NEGDIR)/bad_semantic.cg1.asm; \
 	  ./$(ICC) -q -d $(NEGDIR) tests/fixtures/bad_semantic.citu 2>$(NEGDIR)/sema2.err; s=$$?; \
 	  if [ $$s -eq 1 ] && [ "$$(cat $(NEGDIR)/bad_semantic.sym)" = "PRE-EXISTING SYM" ] && \
 	  [ "$$(cat $(NEGDIR)/bad_semantic.ir)" = "PRE-EXISTING IR" ] && grep -q "bad_semantic.sym' from an earlier run" $(NEGDIR)/sema2.err && \
 	  grep -q "bad_semantic.ir' from an earlier run" $(NEGDIR)/sema2.err && [ ! -f $(NEGDIR)/bad_semantic.sym.tmp ] && \
-	  [ ! -f $(NEGDIR)/bad_semantic.ir.tmp ]; then \
-	  echo "  OK: semantic error keeps a pre-existing .sym and .ir untouched and says so"; \
+	  [ ! -f $(NEGDIR)/bad_semantic.ir.tmp ] && [ "$$(cat $(NEGDIR)/bad_semantic.cg1.asm)" = "PRE-EXISTING ASM" ] && \
+	  grep -q "bad_semantic.cg1.asm' from an earlier run" $(NEGDIR)/sema2.err; then \
+	  echo "  OK: semantic error keeps a pre-existing .sym, .ir and .cg1.asm untouched and says so"; \
 	  else echo "  FAIL: pre-existing .sym exit=$$s"; exit 1; fi
 	@./$(ICC) -q -d $(NEGDIR) tests/fixtures/bad_semantic.citu tests/fixtures/multi_lib.citu 2>$(NEGDIR)/sema3.err; s=$$?; \
 	  if [ $$s -eq 1 ] && grep -q "was not compiled" $(NEGDIR)/sema3.err && [ ! -f $(NEGDIR)/multi_lib.sym ] && \
-	  [ ! -f $(NEGDIR)/multi_lib.ir ]; then \
+	  [ ! -f $(NEGDIR)/multi_lib.ir ] && [ ! -f $(NEGDIR)/multi_lib.cg1.asm ]; then \
 	  echo "  OK: a failed unit stops the later units of the same program"; \
 	  else echo "  FAIL: multi-file chain exit=$$s"; exit 1; fi
 	@./$(ICC) -q --stop-after parse -d $(STOPDIR) tests/fixtures/min_return.citu; s=$$?; \
@@ -123,8 +131,17 @@ integration: $(ICC) $(INTEG_BIN)
 	  if [ $$s -eq 0 ] && [ -f $(STOPDIR)/computeHalf.sym ] && [ ! -f $(STOPDIR)/computeHalf.ir ]; then \
 	  echo "  OK: --stop-after sema -> .lex/.ast/.sym, no .ir (Phase 3 behaviour)"; else echo "  FAIL: stop-after sema exit=$$s"; exit 1; fi
 	@./$(ICC) -q --stop-after ir -d $(STOPDIR) tests/fixtures/computeHalf.citu; s=$$?; \
-	  if [ $$s -eq 0 ] && cmp -s $(STOPDIR)/computeHalf.ir tests/golden/computeHalf.ir && [ ! -f $(STOPDIR)/computeHalf.ir.tmp ]; then \
-	  echo "  OK: --stop-after ir -> .ir equal to the Section 5.5 golden file"; else echo "  FAIL: stop-after ir exit=$$s"; exit 1; fi
+	  if [ $$s -eq 0 ] && cmp -s $(STOPDIR)/computeHalf.ir tests/golden/computeHalf.ir && [ ! -f $(STOPDIR)/computeHalf.ir.tmp ] && \
+	  [ ! -f $(STOPDIR)/computeHalf.cg1.asm ]; then \
+	  echo "  OK: --stop-after ir -> .ir equal to the Section 5.5 golden file, no .cg1.asm"; else echo "  FAIL: stop-after ir exit=$$s"; exit 1; fi
+	@./$(ICC) -q --stop-after cg1 -d $(STOPDIR) tests/fixtures/computeHalf.citu; s=$$?; \
+	  if [ $$s -eq 0 ] && cmp -s $(STOPDIR)/computeHalf.cg1.asm tests/golden/computeHalf.cg1.asm && \
+	  [ ! -f $(STOPDIR)/computeHalf.cg1.asm.tmp ]; then \
+	  echo "  OK: --stop-after cg1 -> .cg1.asm equal to the Section 5.6-F golden file"; else echo "  FAIL: stop-after cg1 exit=$$s"; exit 1; fi
+	@printf "OLD ASM\n" > $(STOPDIR)/min_return.cg1.asm; \
+	  ./$(ICC) -q -d $(STOPDIR) tests/fixtures/min_return.citu; s=$$?; \
+	  if [ $$s -eq 0 ] && [ "$$(head -c 24 $(STOPDIR)/min_return.cg1.asm)" = "; @FORMAT | ICC_CG1_ASM " ]; then \
+	  echo "  OK: the default pipeline replaces an older .cg1.asm atomically"; else echo "  FAIL: .cg1.asm replace exit=$$s"; exit 1; fi
 	@printf "OLD IR\n" > $(STOPDIR)/audit_module.ir; \
 	  ./$(ICC) -q -d $(STOPDIR) tests/fixtures/audit_module.citu; s=$$?; \
 	  if [ $$s -eq 0 ] && cmp -s $(STOPDIR)/audit_module.ir tests/golden/audit_module.ir; then \
@@ -135,6 +152,12 @@ integration: $(ICC) $(INTEG_BIN)
 	  if [ $$s -eq 2 ]; then echo "  OK: no input -> exit 2"; else echo "  FAIL: no-input exit=$$s"; exit 1; fi
 	@./$(ICC) -q examples/../README.md 2>/dev/null; s=$$?; \
 	  if [ $$s -eq 2 ]; then echo "  OK: non-.citu input refused -> exit 2"; else echo "  FAIL: non-citu exit=$$s"; exit 1; fi
+	@echo ""; echo ">>> Optional sanity check: nasm -f win32 on every .cg1.asm (assembly only, no linking)"
+	@if command -v nasm >/dev/null 2>&1; then status=0; \
+	  for f in $(OUTDIR)/*.cg1.asm; do out=$$(nasm -f win32 "$$f" -o "$$f.obj" 2>&1); s=$$?; \
+	  if [ $$s -eq 0 ] && [ -z "$$out" ]; then echo "  OK: nasm -f win32 $$(basename $$f)"; \
+	  else echo "  FAIL: nasm -f win32 $$(basename $$f) exit=$$s $$out"; status=1; fi; done; exit $$status; \
+	  else echo "  SKIP: nasm not found on PATH"; fi
 	@echo ""; echo "INTEGRATION PASSED"
 
 check: test integration

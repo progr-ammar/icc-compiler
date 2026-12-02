@@ -1,4 +1,4 @@
-// Phase 2 + Phase 3 + Phase 4 Stage 4B integration verifier.
+// Phase 2 + Phase 3 + Phase 4 (Stages 4B and 4C) integration verifier.
 //
 // Usage: test_integration <dir-with-icc-output>
 //
@@ -7,10 +7,11 @@
 // and once on the two-file program tests/fixtures/multi_lib.citu + multi_app.citu.
 // This program inspects the files the CLI actually wrote: it re-reads every .lex
 // with LexReader, every .ast with AstReader, every .sym with SymReader (enforcing
-// NODE_TYPES == @TOTAL_NODES) and every .ir with IrReader (against that .sym and
-// .ast), checks the Section 2 counts, compares the spec's golden files
-// (Sections 5.2-5.5) byte-for-byte, and cross-checks the CLI output against
-// independent Lexer/Parser, SemanticAnalyzer and IrBuilder runs.
+// NODE_TYPES == @TOTAL_NODES), every .ir with IrReader (against that .sym and
+// .ast) and every .cg1.asm with AsmReader (against the .ast node count), checks
+// the Section 2 counts, compares the spec's golden files (Sections 5.2-5.6)
+// byte-for-byte, and cross-checks the CLI output against independent
+// Lexer/Parser, SemanticAnalyzer, IrBuilder and CodeGen1 runs.
 
 #include <cstddef>
 #include <cstdio>
@@ -26,6 +27,10 @@
 #include "ir_builder.h"
 #include "ir_reader.h"
 #include "ir_schema.h"
+#include "asm.h"
+#include "asm_reader.h"
+#include "asm_schema.h"
+#include "codegen1.h"
 #include "lex_reader.h"
 #include "lexer.h"
 #include "parser.h"
@@ -115,6 +120,41 @@ std::vector<IRInstruction> verifyIr(const std::string& outDir, const std::string
     check(readFile(refIr, refText) && refText == rawIr, stem + ": CLI .ir equals independent IrBuilder run");
     std::remove(refIr.c_str());
     return ir.getInstructions();
+}
+
+// The .cg1.asm written by the CLI: AsmReader with the .ast node count, LF only,
+// no leftover .cg1.asm.tmp, and identical to an independent CodeGen1 run.
+// Returns the module read from disk.
+AsmModule verifyCg1(const std::string& outDir, const std::string& stem, int totalNodes) {
+    const std::string asmPath = outDir + "/" + stem + ".cg1.asm";
+    asm_schema::Context c;
+    c.totalAstNodes = totalNodes;
+    AsmReader reader;
+    check(reader.read(asmPath, c), "AsmReader accepts " + asmPath + " with @TOTAL_NODES " + std::to_string(totalNodes) +
+                                   " (" + reader.getErrorMessage() + ")");
+    checkEq(reader.getModule().format, std::string("ICC_CG1_ASM"), stem + ": .cg1.asm tag");
+    checkEq(reader.getModule().source, stem + ".citu", stem + ": .cg1.asm @SOURCE");
+    std::string rawAsm;
+    check(readFile(asmPath, rawAsm) && rawAsm.find('\r') == std::string::npos, stem + ": .cg1.asm uses LF line endings");
+    std::string leftover;
+    check(!readFile(asmPath + ".tmp", leftover), stem + ": no leftover .cg1.asm.tmp");
+
+    CodeGen1 codegen;
+    const std::string refAsm = outDir + "/" + stem + ".ref.cg1.asm";
+    check(codegen.generate(outDir + "/" + stem + ".ir", outDir + "/" + stem + ".sym") && codegen.writeAsm(refAsm),
+          stem + ": independent CodeGen 1 run (" + codegen.getErrorMessage() + ")");
+    std::string refText;
+    check(readFile(refAsm, refText) && refText == rawAsm, stem + ": CLI .cg1.asm equals independent CodeGen1 run");
+    std::remove(refAsm.c_str());
+    return reader.getModule();
+}
+
+std::size_t countDirectives(const AsmModule& m, const std::string& kind) {
+    std::size_t n = 0;
+    for (const AsmRecord& r : m.records) {
+        n += (r.recKind == "DIR" && r.field1 == kind) ? 1 : 0;
+    }
+    return n;
 }
 
 void verifySample(const std::string& outDir, const Sample& s) {
@@ -227,10 +267,18 @@ void verifySample(const std::string& outDir, const Sample& s) {
     }
     checkEq(funcBlocks, s.funcs, s.stem + ": one FUNC_BEGIN ... FUNC_END block per local function");
 
+    // 9. The .cg1.asm written by the CLI (Stage 4C)
+    const AsmModule cg1 = verifyCg1(outDir, s.stem, static_cast<int>(ast.size()));
+    checkEq(cg1.memFuncs.size(), s.funcs, s.stem + ": one @MEM_FUNC per local function");
+    checkEq(countDirectives(cg1, "GLOBAL"), s.funcs, s.stem + ": one GLOBAL per local function");
+    checkEq(countDirectives(cg1, "EXTERN"), static_cast<std::size_t>(0), s.stem + ": no EXTERN in a one-file program");
+    checkEq(cg1.memSyms.size(), t.symbols.size(), s.stem + ": one @MEM_SYM per .sym symbol");
+    checkEq(cg1.memStructs.size(), t.structs.size(), s.stem + ": one @MEM_STRUCT per .sym struct");
+
     std::cout << ((g_failures == before) ? "  OK: " : "  ERRORS: ")
               << lr.getTokens().size() << " tokens, " << ast.size() << " AST nodes, "
               << t.symbols.size() << " symbols, " << t.scopes.size() << " scopes, "
-              << ir.size() << " IR instructions\n";
+              << ir.size() << " IR instructions, " << cg1.records.size() << " asm records\n";
 }
 
 // Two-file program compiled by one icc invocation: multi_app imports multi_lib.sym
@@ -289,6 +337,23 @@ void verifyMultiFile(const std::string& outDir) {
     check(externalCall, "multi_app.ir: CALL fn:manhattan argc:2 (external function)");
     check(importedField, "multi_app.ir: FIELD_STORE through imported struct Point");
     check(!definesManhattan, "multi_app.ir: the imported function has no FUNC_BEGIN block");
+
+    // Each unit emits its own .cg1.asm: multi_lib exports manhattan, multi_app
+    // declares it EXTERN and calls it, and lays out the imported struct Point
+    const AsmModule libAsm = verifyCg1(outDir, "multi_lib", static_cast<int>(libAst.getAstNodes().size()));
+    const AsmModule appAsm = verifyCg1(outDir, "multi_app", static_cast<int>(ar.getAstNodes().size()));
+    checkEq(countDirectives(libAsm, "GLOBAL"), static_cast<std::size_t>(1), "multi_lib.cg1.asm: GLOBAL manhattan");
+    checkEq(countDirectives(libAsm, "EXTERN"), static_cast<std::size_t>(0), "multi_lib.cg1.asm: no EXTERN");
+    bool externManhattan = false;
+    bool callManhattan = false;
+    for (const AsmRecord& r : appAsm.records) {
+        externManhattan = externManhattan || (r.recKind == "DIR" && r.field1 == "EXTERN" && r.field2 == "manhattan");
+        callManhattan = callManhattan || (r.recKind == "INS" && r.nasmText == "call manhattan");
+    }
+    check(externManhattan, "multi_app.cg1.asm: extern manhattan");
+    check(callManhattan, "multi_app.cg1.asm: call manhattan");
+    check(appAsm.memStructs.size() == 1 && appAsm.memStructs[0].structName == "Point" &&
+          appAsm.memStructs[0].fieldLayout == "x:0:4,y:4:4", "multi_app.cg1.asm: @MEM_STRUCT of the imported Point");
     std::cout << ((g_failures == before) ? "  OK" : "  ERRORS") << "\n";
 }
 
@@ -313,7 +378,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     const std::string outDir = argv[1];
-    std::cout << "=== ICC Phase 2-4B Integration Verification (CLI output in '" << outDir << "') ===\n";
+    std::cout << "=== ICC Phase 2-4 Integration Verification (CLI output in '" << outDir << "') ===\n";
 
     const std::vector<Sample> samples = {
         {"examples/prog1_geometry.citu", "prog1_geometry", 122, 84,
@@ -336,6 +401,7 @@ int main(int argc, char** argv) {
     verifyGolden(outDir + "/min_return.sym", "tests/golden/min_return.sym");
     verifyGolden(outDir + "/computeHalf.ir", "tests/golden/computeHalf.ir");
     verifyGolden(outDir + "/audit_module.ir", "tests/golden/audit_module.ir");
+    verifyGolden(outDir + "/computeHalf.cg1.asm", "tests/golden/computeHalf.cg1.asm");
     verifyMultiFile(outDir);
 
     std::cout << "\n=== Summary: " << (g_checks - g_failures) << " checks passed, "

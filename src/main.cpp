@@ -1,4 +1,4 @@
-// icc — ITU Compiler Collection command-line driver (Phases 2-3 and Phase 4 Stage 4B).
+// icc — ITU Compiler Collection command-line driver (Phases 2-4: front end, IR Builder, CodeGen 1).
 //
 // Implements the file-decoupled front end of Specification v1.4, Section 1.1:
 //
@@ -7,6 +7,7 @@
 //   <prog>.ast (+ <prog>.lex, + earlier units' .sym)
 //       --AstReader / LexReader / SymReader--> SemanticAnalyzer --SymWriter--> <prog>.sym
 //   <prog>.ast + <prog>.sym --AstReader / SymReader--> IrBuilder --IrWriter--> <prog>.ir
+//   <prog>.ir + <prog>.sym  --IrReader / SymReader--> CodeGen1 --AsmWriter--> <prog>.cg1.asm
 //
 // No stage receives another stage's in-memory data: each one is handed only file
 // paths and reconstructs its input with the matching Reader.
@@ -21,6 +22,7 @@
 
 #include "ast_reader.h"
 #include "ast_writer.h"
+#include "codegen1.h"
 #include "ir_builder.h"
 #include "lex_writer.h"
 #include "lexer.h"
@@ -30,7 +32,7 @@
 namespace {
 
 const char* const kVersion =
-    "icc 0.4.0 (Phases 2-4B: Lexer, LL(1) Parser, AST, Semantic Analyzer, IR Builder; Citu spec v1.4)";
+    "icc 0.5.0 (Phases 2-4: Lexer, LL(1) Parser, AST, Semantic Analyzer, IR Builder, CodeGen 1; Citu spec v1.4)";
 
 enum ExitCode {
     kExitOk = 0,
@@ -39,12 +41,12 @@ enum ExitCode {
     kExitIo = 3             // cannot read source / write intermediate file
 };
 
-enum class StopAfter { Lex, Parse, Sema, Ir };
+enum class StopAfter { Lex, Parse, Sema, Ir, Cg1 };
 
 struct Options {
     std::vector<std::string> inputs;
     std::string outDir;              // empty => alongside each source file
-    StopAfter stopAfter = StopAfter::Ir;
+    StopAfter stopAfter = StopAfter::Cg1;
     bool quiet = false;
 };
 
@@ -56,21 +58,23 @@ void printUsage(std::ostream& os) {
           "  <file>.lex  -> <file>.ast (LexReader + LL(1) Parser + AstWriter)\n"
           "  <file>.ast  -> <file>.sym (AstReader + Semantic Analyzer + SymWriter)\n"
           "  <file>.ast + <file>.sym -> <file>.ir (AstReader + SymReader + IR Builder + IrWriter)\n"
+          "  <file>.ir + <file>.sym  -> <file>.cg1.asm (IrReader + SymReader + CodeGen 1 + AsmWriter)\n"
           "Files on one command line form one program: each file imports Sections 1-2\n"
           "of the .sym files of the files before it, so providers must come first.\n"
-          "If a file fails semantic analysis or IR building, the files after it are not compiled.\n"
+          "If a file fails semantic analysis, IR building or CodeGen 1, the files after it are\n"
+          "not compiled.\n"
           "\n"
           "Options:\n"
-          "  -d, --out-dir <dir>     Write .lex/.ast/.sym/.ir into <dir> (must exist).\n"
+          "  -d, --out-dir <dir>     Write .lex/.ast/.sym/.ir/.cg1.asm into <dir> (must exist).\n"
           "                          Default: the directory of each source file.\n"
-          "  --stop-after <stage>    'lex', 'parse', 'sema', or 'ir' (default).\n"
+          "  --stop-after <stage>    'lex', 'parse', 'sema', 'ir', or 'cg1' (default).\n"
           "  -q, --quiet             Print diagnostics only.\n"
           "  -h, --help              Show this help.\n"
           "  --version               Show version information.\n"
           "\n"
           "Exit status: 0 success, 1 lexical/syntax/semantic/format error, 2 usage error,\n"
-          "3 I/O error. Assembly code generation, optimizers and '-o app.exe' are not part of\n"
-          "this build.\n";
+          "3 I/O error. CodeGen 2 (.cg2.asm), the optimizers, linking and '-o app.exe' are\n"
+          "not part of this build.\n";
 }
 
 bool endsWith(const std::string& s, const std::string& suffix) {
@@ -126,6 +130,7 @@ struct UnitPaths {
     std::string ast;
     std::string sym;
     std::string ir;
+    std::string cg1;
 };
 
 UnitPaths unitPathsFor(const std::string& sourcePath, const Options& opts) {
@@ -139,6 +144,7 @@ UnitPaths unitPathsFor(const std::string& sourcePath, const Options& opts) {
     p.ast = joinDir(outDir, stem + ".ast");
     p.sym = joinDir(outDir, stem + ".sym");
     p.ir = joinDir(outDir, stem + ".ir");
+    p.cg1 = joinDir(outDir, stem + ".cg1.asm");
     return p;
 }
 
@@ -171,7 +177,7 @@ int parseArguments(int argc, char** argv, Options& opts, bool& exitEarly) {
         }
         if (arg == "--stop-after") {
             if (i + 1 >= argc) {
-                std::cerr << "icc: error: --stop-after requires 'lex', 'parse', 'sema' or 'ir'\n";
+                std::cerr << "icc: error: --stop-after requires 'lex', 'parse', 'sema', 'ir' or 'cg1'\n";
                 return kExitUsage;
             }
             const std::string stage = argv[++i];
@@ -183,9 +189,11 @@ int parseArguments(int argc, char** argv, Options& opts, bool& exitEarly) {
                 opts.stopAfter = StopAfter::Sema;
             } else if (stage == "ir") {
                 opts.stopAfter = StopAfter::Ir;
+            } else if (stage == "cg1") {
+                opts.stopAfter = StopAfter::Cg1;
             } else {
                 std::cerr << "icc: error: unknown stage '" << stage
-                          << "' (expected 'lex', 'parse', 'sema' or 'ir')\n";
+                          << "' (expected 'lex', 'parse', 'sema', 'ir' or 'cg1')\n";
                 return kExitUsage;
             }
             continue;
@@ -340,6 +348,35 @@ int runIrBuild(const UnitPaths& p, std::size_t& instrCount) {
     return kExitOk;
 }
 
+// Stage 4C: .ir + .sym -> .cg1.asm (CodeGen 1, 32-bit x86 NASM, Section 5.6).
+// Same safe-write convention: '<stem>.cg1.asm.tmp' is renamed over '<stem>.cg1.asm'
+// only after AsmWriter succeeds; a failure never deletes an older .cg1.asm.
+int runCodeGen1(const UnitPaths& p, std::size_t& recordCount) {
+    CodeGen1 codegen;
+    if (!codegen.generate(p.ir, p.sym)) {
+        std::cerr << codegen.getErrorMessage() << "\n";
+        noteKeptStale(p.cg1, p);
+        return codegen.getErrorCode().empty() ? kExitIo : kExitCompileError;
+    }
+
+    const std::string tmp = p.cg1 + ".tmp";
+    std::remove(tmp.c_str());
+    if (!codegen.writeAsm(tmp)) {
+        std::remove(tmp.c_str());
+        std::cerr << "icc: error: " << codegen.getErrorMessage() << "\n";
+        noteKeptStale(p.cg1, p);
+        return codegen.getErrorCode().empty() ? kExitIo : kExitCompileError;
+    }
+    std::remove(p.cg1.c_str());
+    if (std::rename(tmp.c_str(), p.cg1.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        std::cerr << "icc: error: cannot move '" << tmp << "' to '" << p.cg1 << "'\n";
+        return kExitIo;
+    }
+    recordCount = codegen.getModule().records.size();
+    return kExitOk;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -368,21 +405,26 @@ int main(int argc, char** argv) {
         int status = runFrontEnd(p, opts, tokens, nodes);
         std::size_t symbols = 0;
         std::size_t instrs = 0;
-        const bool runSema = opts.stopAfter == StopAfter::Sema || opts.stopAfter == StopAfter::Ir;
-        const bool runIr = opts.stopAfter == StopAfter::Ir;
+        std::size_t records = 0;
+        const bool runSema = opts.stopAfter >= StopAfter::Sema;
+        const bool runIr = opts.stopAfter >= StopAfter::Ir;
+        const bool runCg1 = opts.stopAfter >= StopAfter::Cg1;
+        // Each stage runs only if every earlier stage succeeded; a stage that is not
+        // reached says so when an older output file of it is left in place.
         if (status == kExitOk && runSema) {
             status = runSemantic(p, earlierSyms, symbols);
-            if (status != kExitOk && runIr) {
-                noteKeptStale(p.ir, p);
-            }
         } else if (status != kExitOk && runSema) {
             noteKeptStaleSym(p);
-            if (runIr) {
-                noteKeptStale(p.ir, p);
-            }
         }
         if (status == kExitOk && runIr) {
             status = runIrBuild(p, instrs);
+        } else if (status != kExitOk && runIr) {
+            noteKeptStale(p.ir, p);
+        }
+        if (status == kExitOk && runCg1) {
+            status = runCodeGen1(p, records);
+        } else if (status != kExitOk && runCg1) {
+            noteKeptStale(p.cg1, p);
         }
 
         if (status != kExitOk) {
@@ -408,6 +450,9 @@ int main(int argc, char** argv) {
             }
             if (runIr) {
                 std::cout << "; " << instrs << " IR instructions -> " << p.ir;
+            }
+            if (runCg1) {
+                std::cout << "; " << records << " asm records -> " << p.cg1;
             }
             std::cout << "\n";
         }
