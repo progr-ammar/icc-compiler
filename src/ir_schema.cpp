@@ -527,6 +527,51 @@ bool validateProgram(const std::vector<IRInstruction>& prog,
             }
         }
     }
+
+    // Operand typing (23-opcode table: every value operand has type DATA_TYPE).
+    // A temporary has the DATA_TYPE of its defining instruction (BOOL_COND for
+    // CMP_*); with a .sym, a sym: value operand or ASSIGN destination has the
+    // DATA_TYPE of its Section 4 symbol. Literals carry no type of their own.
+    std::map<long long, std::string> tempType;
+    for (std::size_t i = 0; i < n; ++i) {
+        const IRInstruction& in = prog[i];
+        const int id = static_cast<int>(i);
+        if (in.opcode == "FUNC_BEGIN") {
+            tempType.clear();
+            continue;
+        }
+        const bool isCmp = startsWith(in.opcode, "CMP_");
+        const bool isArith = in.opcode == "ADD" || in.opcode == "SUB" || in.opcode == "MUL" || in.opcode == "DIV";
+        std::vector<const Operand*> values;
+        if (isArith || isCmp) {
+            values = {&a1[i], &a2[i]};
+        } else if (in.opcode == "FIELD_STORE") {
+            values = {&a2[i]};
+        } else if (in.opcode == "ASSIGN" || in.opcode == "JMP_FALSE" || in.opcode == "PARAM" || in.opcode == "RET") {
+            values = {&a1[i]};
+        }
+        if (in.opcode == "ASSIGN" && dest[i].kind == Kind::Sym) {
+            values.push_back(&dest[i]);
+        }
+        for (const Operand* op : values) {
+            if (op->kind == Kind::Temp) {
+                const std::string& t = tempType[op->num];
+                if (t != in.dataType) {
+                    return fail(out, id, in.opcode + " " + in.dataType + " uses temporary %t" + std::to_string(op->num) +
+                                         " of type " + t);
+                }
+            } else if (op->kind == Kind::Sym && st != nullptr) {
+                const SymbolTableEntry& sy = st->symbols[static_cast<std::size_t>(op->num)];
+                if (sy.dataType != in.dataType) {
+                    return fail(out, id, in.opcode + " " + in.dataType + " uses sym:" + std::to_string(op->num) + ":" +
+                                         sy.identName + " of type " + sy.dataType);
+                }
+            }
+        }
+        if (dest[i].kind == Kind::Temp) {
+            tempType[dest[i].num] = isCmp ? std::string("BOOL_COND") : in.dataType;
+        }
+    }
     return true;
 }
 

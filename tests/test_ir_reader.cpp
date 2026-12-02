@@ -305,6 +305,36 @@ void testIR9_Reuse(TestContext& ctx) {
     std::remove(bad.c_str());
 }
 
+// IR10 (Stage 4B): operand typing from the 23-opcode table — every value operand
+// has the instruction's DATA_TYPE (a temporary the DATA_TYPE of its definition,
+// BOOL_COND for CMP_*; a sym: operand its .sym Section 4 type)
+void testIR10_OperandTyping(TestContext& ctx) {
+    const std::string half = golden(ctx, "computeHalf.ir");
+    const std::string audit = golden(ctx, "audit_module.ir");
+    expectReaderError(ctx, mutate(ctx, half, "2 | ASSIGN | uint32 | sym:1:res | %t0", "2 | ASSIGN | int32 | sym:1:res | %t0",
+                                  "IR10"), kInv, "IR10_uint32_temp_used_as_int32");
+    expectReaderError(ctx, mutate(ctx, audit, "3 | SUB | int32 | %t1 | lit:100 | sym:0:currentMarks",
+                                  "3 | SUB | int32 | %t1 | %t0 | sym:0:currentMarks", "IR10"), kInv,
+                      "IR10_bool_cond_temp_in_arithmetic");
+    expectReaderError(ctx, mutate(ctx, audit, "2 | JMP_FALSE | BOOL_COND |", "2 | JMP_FALSE | int32 |", "IR10"), kInv,
+                      "IR10_bool_cond_temp_as_integer_condition");
+
+    // A sym: operand of the wrong type is only detectable with the module's .sym
+    const std::string wrongSym = mutate(ctx, audit, "1 | CMP_NE | int32 |", "1 | CMP_NE | uint32 |", "IR10");
+    const std::string path = outPath("ir10_sym.ir");
+    ctx.checkTrue(writeRawFileBinary(path, wrongSym), "IR10: write fixture");
+    IrReader r;
+    ctx.checkTrue(r.read(path), "IR10: without .sym the sym: type is not checked (" + r.getErrorMessage() + ")");
+    std::remove(path.c_str());
+    const ModuleContext m = buildModule(ctx, readFixture(ctx, "tests/fixtures/audit_module.citu"), "audit_module");
+    if (m.ok) {
+        expectReaderError(ctx, wrongSym, kInv, "IR10_int32_symbol_in_uint32_compare", m.context());
+        IrReader ok;
+        ctx.checkTrue(ok.read("tests/golden/audit_module.ir", m.context()),
+                      "IR10: golden audit_module.ir is well typed (" + ok.getErrorMessage() + ")");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -318,6 +348,7 @@ int main() {
         {"IR6_Class_A_Escape_Errors", testIR6_EscapeErrors},
         {"IR7_Opcode_Table_And_Rules_1_To_5", testIR7_Invariants},
         {"IR8_Rules_4_And_6_With_Sym_And_Ast", testIR8_CrossFileContext},
-        {"IR9_Instance_Reuse", testIR9_Reuse}
+        {"IR9_Instance_Reuse", testIR9_Reuse},
+        {"IR10_Operand_Typing", testIR10_OperandTyping}
     });
 }
