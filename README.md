@@ -7,7 +7,7 @@ The authoritative design document is the Phase 1 specification
 Every compiler phase talks to the next one **only through an intermediate file on
 disk** (Reader → Engine → Writer, spec §1.1). No phase hands C++ objects to another.
 
-## Current status: Phases 2 and 3 complete
+## Current status: Phases 2, 3 and 4 complete
 
 | Phase | Component | Status |
 | :--- | :--- | :--- |
@@ -15,8 +15,15 @@ disk** (Reader → Engine → Writer, spec §1.1). No phase hands C++ objects to
 | 2 | Table-driven LL(1) parser → `.ast` (Parser, AstWriter, AstReader) | Implemented and tested |
 | 3 | Symbol-table structures and `.sym` I/O (SymWriter, SymReader) | Implemented and tested |
 | 3 | Two-pass semantic analyzer → `.sym`, with cross-file `.sym` imports | Implemented and tested |
-| 2–3 | `icc` CLI driver (`.citu → .lex → .ast → .sym`) | Implemented and tested |
-| 4–8 | Code generation, optimizers, linker / `.exe` | **Not implemented yet** |
+| 4 | Target-neutral IR structures and `.ir`/`.opt1.ir` I/O (IrWriter, IrReader) | Implemented and tested |
+| 4 | IR Builder → `.ir` (`.ast` + `.sym`) | Implemented and tested |
+| 4 | Structured-assembly structures and `.asm` I/O (AsmWriter, AsmReader) | Implemented and tested |
+| 4 | CodeGen 1 → `.cg1.asm` (32-bit x86 NASM, `.ir` + `.sym`) | Implemented and tested |
+| 2–4 | `icc` CLI driver (`.citu → .lex → .ast → .sym → .ir → .cg1.asm`) | Implemented and tested |
+| 5–8 | CodeGen 2 (`.cg2.asm`), Optimizer 1/2, linker / `.exe` | **Not implemented yet** |
+
+Decision C1 is locked to **Option A**: the IR is target-neutral, and Optimizer 1
+(Phase 6, not implemented yet) will work on `.ir` → `.opt1.ir`.
 
 What is implemented, per the v1.4 specification:
 
@@ -28,12 +35,26 @@ What is implemented, per the v1.4 specification:
   - **Pass 2** checks function bodies: scopes, function-wide unique names, strict type equality, `INT_LITERAL` adaptation, 64-bit constant folding, conditions, the `main` signature, return rules, `khali` and struct-value restrictions, and reserved names.
   - All 18 `SEMANTIC_ERROR_*` codes are produced.
   - Every AST node is annotated (§5.4).
-- **File formats:** `.lex` (§5.2), `.ast` (§5.3) and `.sym` (§5.4), with full Reader validation.
+- **IR Builder (§5.5):** three-address IR with the 23 opcodes.
+  - Expressions are lowered left-to-right into temporaries; Phase 3's folded constants become `lit:` operands.
+  - `agar`/`magar`/`jabtak` use labels and `JMP_FALSE`/`JMP`; calls use contiguous `PARAM` groups before `CALL`/`CALL_VOID`; returns use `RET`/`RET_VOID`.
+  - Struct fields use `FIELD_LOAD`/`FIELD_STORE`.
+  - The output is validated against the six IR rules and operand typing before it is written.
+- **CodeGen 1 (§5.6):** one fixed 32-bit x86 NASM template per IR instruction (Option A).
+  - **Frame layout:** parameters at `[ebp + 8 + 4i]` (cdecl); every local in `SYM_ID` order, then every IR temporary, gets a 4-byte slot below `ebp`; a struct takes one 4-byte slot per field.
+  - **Loads and stores by type:** `mov` (dword), `movsx` (word, signed), `movzx` (word unsigned, byte).
+  - **Arithmetic:** 16-bit arithmetic is followed by `cwde` or `movzx eax, ax`; division uses `cdq`/`idiv`, `cwd`/`idiv`, `xor edx, edx`/`div`, or `xor dx, dx`/`div` by type.
+  - **Comparisons:** `cmp`/`setcc`, signed or unsigned by type.
+  - **Calls and exports:** arguments are pushed right to left and the caller cleans up with `add esp, 4P`. Every defined function gets `global`, and every called imported function gets `extern`.
+  - **Memory map:** written in the `; @MEM_STRUCT` / `@MEM_FUNC` / `@MEM_SYM` / `@MEM_TEMP` header lines.
+- **File formats:** `.lex` (§5.2), `.ast` (§5.3), `.sym` (§5.4), `.ir`/`.opt1.ir` (§5.5) and the structured assembly format (§5.6-B), with full Reader validation.
+  - AsmReader implements the complete §5.6-C protocol for every assembly tag (`ICC_CG1_ASM`, `ICC_CG2_ASM`, `ICC_OPT1_ASM`, `ICC_OPT2_ASM`, `ICC_LINKED_ASM`), so later phases can reuse it.
 
 ## Requirements
 
 - `g++` with C++17 support (tested with MinGW-w64 `g++ 8.1.0`, i686).
 - GNU make: `make` from Git Bash/MSYS, or `mingw32-make` with a POSIX `sh` on `PATH`.
+- Optional: `nasm` on `PATH`. `make integration` then also checks that every generated `.cg1.asm` assembles with `nasm -f win32`. Nothing is linked.
 
 ## Build
 
@@ -49,6 +70,8 @@ g++ -std=c++17 -Wall -Wextra -pedantic -Iinclude \
     src/lexer.cpp src/lex_writer.cpp src/lex_reader.cpp src/ast_schema.cpp \
     src/parser.cpp src/ast_writer.cpp src/ast_reader.cpp \
     src/sym_schema.cpp src/sym_writer.cpp src/sym_reader.cpp src/semantic_analyzer.cpp \
+    src/ir_schema.cpp src/ir_writer.cpp src/ir_reader.cpp src/ir_builder.cpp \
+    src/asm_schema.cpp src/asm_writer.cpp src/asm_reader.cpp src/codegen1.cpp \
     src/main.cpp -o bin/icc
 ```
 
@@ -59,8 +82,8 @@ The code compiles with no warnings under `-std=c++17 -Wall -Wextra -pedantic`.
 ```text
 icc [options] <file.citu> [<file.citu> ...]
 
-  -d, --out-dir <dir>     write .lex/.ast/.sym into <dir> (must exist); default: next to each source
-  --stop-after <stage>    'lex', 'parse', or 'sema' (default)
+  -d, --out-dir <dir>     write .lex/.ast/.sym/.ir/.cg1.asm into <dir> (must exist); default: next to each source
+  --stop-after <stage>    'lex', 'parse', 'sema', 'ir', or 'cg1' (default)
   -q, --quiet             print diagnostics only
   -h, --help / --version
 ```
@@ -69,8 +92,9 @@ Example:
 
 ```sh
 mkdir -p out
-./bin/icc -d out examples/prog1_geometry.citu
-# examples/prog1_geometry.citu: 122 tokens -> out/prog1_geometry.lex; 84 AST nodes -> out/prog1_geometry.ast; 9 symbols -> out/prog1_geometry.sym
+./bin/icc -d out tests/fixtures/computeHalf.citu
+# tests/fixtures/computeHalf.citu: 19 tokens -> out/computeHalf.lex; 14 AST nodes -> out/computeHalf.ast;
+#   2 symbols -> out/computeHalf.sym; 5 IR instructions -> out/computeHalf.ir; 17 asm records -> out/computeHalf.cg1.asm
 ```
 
 Pipeline for each input:
@@ -83,6 +107,8 @@ Pipeline for each input:
    - the `.sym` of every earlier file on the command line through **SymReader**.
 
    **SymWriter** then writes `<stem>.sym`.
+4. The **IrBuilder** reads `<stem>.ast` (**AstReader**) and `<stem>.sym` (**SymReader**), and **IrWriter** writes `<stem>.ir`.
+5. **CodeGen1** reads `<stem>.ir` (**IrReader**, checked against the `.sym`) and `<stem>.sym` (**SymReader**), and **AsmWriter** writes `<stem>.cg1.asm`.
 
 **Multi-file programs.** The files on one command line form one program, compiled in order, and each file imports the structs and functions of the files before it. Providers must therefore come before consumers:
 
@@ -91,15 +117,17 @@ Pipeline for each input:
 ```
 
 - An imported struct or function appears in the importing `.sym` with `IS_EXTERNAL = 1` and its original `SOURCE_FILE`.
+- In the importing `.cg1.asm`, an imported function that is called is declared `extern`, and an imported struct has its `; @MEM_STRUCT` layout.
 - An earlier file's `main` is never imported.
+- Each file produces its own `.ir` and `.cg1.asm`. Merging modules belongs to Phase 8.
 - If one file fails, the files after it are not compiled.
 
 Independent programs need one `icc` invocation each.
 
 **Outputs on failure.**
 - Stale `<stem>.lex`/`<stem>.ast` from a previous run are removed before a file is compiled.
-- `<stem>.sym` is written to `<stem>.sym.tmp` and renamed into place only after a successful write. A failed analysis therefore never leaves a new or partial `.sym`.
-- A pre-existing `<stem>.sym` from an earlier run is never deleted. It is left untouched, and `icc` prints a note that it does not correspond to the current source.
+- `<stem>.sym`, `<stem>.ir` and `<stem>.cg1.asm` are written to `<name>.tmp` and renamed into place only after a successful write. A failed stage therefore never leaves a new or partial output file.
+- A pre-existing `.sym`, `.ir` or `.cg1.asm` from an earlier run is never deleted. It is left untouched, and `icc` prints a note that it does not correspond to the current source.
 
 Exit status: `0` success, `1` lexical/syntax/semantic/format error, `2` usage error, `3` I/O error.
 Diagnostics use the specification's codes, for example:
@@ -116,11 +144,13 @@ LEXICAL_ERROR_FORBIDDEN_CONSTRUCT in bad_lexical.citu at Line 1, Col 1: Forbidde
 
 ```sh
 make test          # all unit suites
-make integration   # runs bin/icc on the samples and verifies the .lex/.ast/.sym it wrote
+make integration   # runs bin/icc on the samples and verifies every file it wrote
 make check         # both
 ```
 
-Run from the repository root. The suites read `examples/` and `tests/`. The Phase 2 and Stage 3A suites write scratch files under `bin/`, and `test_semantic` writes them under `build/test_semantic/`.
+Run from the repository root. The suites read `examples/` and `tests/`. Scratch files go to these locations:
+- the Phase 2 and Stage 3A suites: `bin/`;
+- every later suite: its own directory under `build/` (`build/test_semantic/`, `build/test_ir/`, `build/test_ir_builder/`, `build/test_asm_io/`, `build/test_codegen1/`).
 
 | Suite | Covers |
 | :--- | :--- |
@@ -131,14 +161,26 @@ Run from the repository root. The suites read `examples/` and `tests/`. The Phas
 | `tests/test_sym_writer.cpp` | `.sym` serialization (golden `min_return.sym` from §5.4), layout and escaping, writer rejection of invalid tables, I/O failure and reuse |
 | `tests/test_sym_reader.cpp` | the §5.4 SymReader validation protocol: header and counts, escapes, every invariant, round trip, reuse |
 | `tests/test_semantic.cpp` | end-to-end golden `min_return.sym`, the sample programs, literal adaptation and constant folding, scopes and visibility, annotations for every node kind, cross-file imports, every `SEMANTIC_ERROR_*` code with its line, reuse, input integrity |
-| `tests/test_integration.cpp` | re-reads the CLI's real `.lex`/`.ast`/`.sym` output, checks §2 counts and `NODE_TYPES == @TOTAL_NODES`, compares byte-for-byte with the spec golden files in `tests/golden/`, checks the two-file program, and cross-checks against independent runs |
+| `tests/test_ir_writer.cpp` | `.ir`/`.opt1.ir` serialization of the §5.5 golden files, escaping, writer rejection of invalid IR, I/O failure and reuse |
+| `tests/test_ir_reader.cpp` | the §5.5 IrReader protocol: header and counts, escapes, the opcode table, Rules 1–6 with and without `.sym`/`.ast`, operand typing, reuse |
+| `tests/test_ir_builder.cpp` | golden `computeHalf.ir` and `audit_module.ir` byte-for-byte, every construct (nested `agar`/`magar`, `jabtak`, structs, calls, constants), multi-file programs, all samples re-read by IrReader, failures and reuse |
+| `tests/test_asm_io.cpp` | the four §5.6-F/§5.7-C assembly listings accepted and rewritten byte-for-byte, tolerated variations, header/framing/field-class errors, counts, escapes, every §5.6-C validation rule, writer validation and I/O, reuse |
+| `tests/test_codegen1.cpp` | golden `computeHalf.cg1.asm` byte-for-byte, the memory map and Phase 4 layout fields, arithmetic and division for every integer type, comparisons and branches, cdecl calls and `khali` functions, multi-file `extern`, all samples re-read by AsmReader, failures and reuse |
+| `tests/test_integration.cpp` | re-reads the CLI's real `.lex`/`.ast`/`.sym`/`.ir`/`.cg1.asm` output, checks §2 counts and `NODE_TYPES == @TOTAL_NODES`, compares byte-for-byte with the spec golden files in `tests/golden/`, checks the two-file program, and cross-checks against independent runs |
 
 The `integration` target also checks the CLI on failing inputs:
 - lexical, syntax and semantic errors;
-- that a pre-existing `.sym` is preserved;
+- that a pre-existing `.sym`, `.ir` and `.cg1.asm` are preserved;
 - that a failure stops the later files of a multi-file program;
-- `--stop-after parse`;
+- every `--stop-after` stage;
 - usage errors.
+
+When `nasm` is on `PATH`, it also assembles every generated `.cg1.asm` with `nasm -f win32`.
+
+**Golden files.**
+- `tests/golden/` holds the complete listings of the specification.
+- The `.cg2.asm`, `.opt2.asm` and `.linked.asm` listings are used only as AsmReader/AsmWriter fixtures until Phases 5–8 exist.
+- In `computeHalf.cg1.asm`, the three COMMENT fields that mention `%t0` are stored as `%25t0`, because §5.1 makes every COMMENT a Class A (percent-escaped) field. They decode to the text shown in §5.6-F.
 
 Expected sample results (spec §2):
 
@@ -153,13 +195,17 @@ Expected sample results (spec §2):
 ```text
 include/   headers: token.h, ast.h, lexer.h, lex_writer.h, lex_reader.h, parser.h,
            ast_schema.h, ast_writer.h, ast_reader.h, sym.h, sym_schema.h,
-           sym_writer.h, sym_reader.h, semantic_analyzer.h
+           sym_writer.h, sym_reader.h, semantic_analyzer.h, ir.h, ir_schema.h,
+           ir_writer.h, ir_reader.h, ir_builder.h, asm.h, asm_schema.h,
+           asm_writer.h, asm_reader.h, codegen1.h
 src/       lexer.cpp, lex_writer.cpp, lex_reader.cpp, parser.cpp,
            ast_schema.cpp (shared §4.2 node schema), ast_writer.cpp, ast_reader.cpp,
            sym_schema.cpp (shared §5.4 rules), sym_writer.cpp, sym_reader.cpp,
-           semantic_analyzer.cpp, main.cpp (CLI)
-tests/     unit suites, test_integration.cpp, sym_test_support.h,
-           fixtures/ (inputs), golden/ (spec §5.2-§5.4 files)
+           semantic_analyzer.cpp, ir_schema.cpp (shared §5.5 rules), ir_writer.cpp,
+           ir_reader.cpp, ir_builder.cpp, asm_schema.cpp (shared §5.6-C rules),
+           asm_writer.cpp, asm_reader.cpp, codegen1.cpp, main.cpp (CLI)
+tests/     unit suites, test_integration.cpp, sym_test_support.h, ir_test_support.h,
+           asm_test_support.h, fixtures/ (inputs), golden/ (spec §5.2-§5.7 files)
 examples/  the three specification sample programs
 doc/       Phase 1 specification (v1.4)
 bin/       build output (icc); build/ holds objects, test binaries and test scratch output
