@@ -1,15 +1,16 @@
-// Phase 2 + Phase 3 integration verifier.
+// Phase 2 + Phase 3 + Phase 4 Stage 4B integration verifier.
 //
 // Usage: test_integration <dir-with-icc-output>
 //
 // Expects that `icc -d <dir>` has already been run (one invocation per program)
-// on examples/prog1..3 and tests/fixtures/{min_return,computeHalf}.citu, and once
-// on the two-file program tests/fixtures/multi_lib.citu + multi_app.citu.
+// on examples/prog1..3 and tests/fixtures/{min_return,computeHalf,audit_module}.citu,
+// and once on the two-file program tests/fixtures/multi_lib.citu + multi_app.citu.
 // This program inspects the files the CLI actually wrote: it re-reads every .lex
-// with LexReader, every .ast with AstReader and every .sym with SymReader
-// (enforcing NODE_TYPES == @TOTAL_NODES), checks the Section 2 counts, compares
-// the spec's golden files (Sections 5.2-5.4) byte-for-byte, and cross-checks the
-// CLI output against independent Lexer/Parser and SemanticAnalyzer runs.
+// with LexReader, every .ast with AstReader, every .sym with SymReader (enforcing
+// NODE_TYPES == @TOTAL_NODES) and every .ir with IrReader (against that .sym and
+// .ast), checks the Section 2 counts, compares the spec's golden files
+// (Sections 5.2-5.5) byte-for-byte, and cross-checks the CLI output against
+// independent Lexer/Parser, SemanticAnalyzer and IrBuilder runs.
 
 #include <cstddef>
 #include <cstdio>
@@ -21,6 +22,10 @@
 
 #include "ast.h"
 #include "ast_reader.h"
+#include "ir.h"
+#include "ir_builder.h"
+#include "ir_reader.h"
+#include "ir_schema.h"
 #include "lex_reader.h"
 #include "lexer.h"
 #include "parser.h"
@@ -80,7 +85,37 @@ struct Sample {
     std::size_t nodes;
     std::vector<std::string> topLevel;  // "STRUCT_DEF:Box", "FUNC_DEF:calcArea", ...
     std::size_t structs, funcs, scopes, symbols;  // expected .sym section sizes
+    std::size_t irInstrs;                         // expected @TOTAL_IR_INSTRS
 };
+
+// The .ir written by the CLI: IrReader with the module's .sym and .ast node count,
+// LF only, no leftover .ir.tmp, and identical to an independent IrBuilder run.
+// Returns the instructions read from disk.
+std::vector<IRInstruction> verifyIr(const std::string& outDir, const std::string& stem, const SymbolTable& symbols,
+                                    int totalNodes) {
+    const std::string irPath = outDir + "/" + stem + ".ir";
+    ir_schema::Context c;
+    c.symbols = &symbols;
+    c.totalAstNodes = totalNodes;
+    IrReader ir;
+    check(ir.read(irPath, c), "IrReader accepts " + irPath + " with its .sym and @TOTAL_NODES " +
+                              std::to_string(totalNodes) + " (" + ir.getErrorMessage() + ")");
+    checkEq(ir.getFormatTag(), std::string("ICC_IR"), stem + ": .ir tag");
+    checkEq(ir.getSourceFilename(), stem + ".citu", stem + ": .ir @SOURCE");
+    std::string rawIr;
+    check(readFile(irPath, rawIr) && rawIr.find('\r') == std::string::npos, stem + ": .ir uses LF line endings");
+    std::string leftover;
+    check(!readFile(irPath + ".tmp", leftover), stem + ": no leftover .ir.tmp");
+
+    IrBuilder builder;
+    const std::string refIr = outDir + "/" + stem + ".ref.ir";
+    check(builder.build(outDir + "/" + stem + ".ast", outDir + "/" + stem + ".sym") && builder.writeIr(refIr),
+          stem + ": independent IR build (" + builder.getErrorMessage() + ")");
+    std::string refText;
+    check(readFile(refIr, refText) && refText == rawIr, stem + ": CLI .ir equals independent IrBuilder run");
+    std::remove(refIr.c_str());
+    return ir.getInstructions();
+}
 
 void verifySample(const std::string& outDir, const Sample& s) {
     std::cout << "--- " << s.citu << "\n";
@@ -183,9 +218,19 @@ void verifySample(const std::string& outDir, const Sample& s) {
     check(readFile(refSym, refText) && refText == rawSym, s.stem + ": CLI .sym equals independent analysis");
     std::remove(refSym.c_str());
 
+    // 8. The .ir written by the CLI (Stage 4B)
+    const std::vector<IRInstruction> ir = verifyIr(outDir, s.stem, t, static_cast<int>(ast.size()));
+    checkEq(ir.size(), s.irInstrs, s.stem + ": @TOTAL_IR_INSTRS");
+    std::size_t funcBlocks = 0;
+    for (const IRInstruction& in : ir) {
+        funcBlocks += (in.opcode == "FUNC_BEGIN") ? 1 : 0;
+    }
+    checkEq(funcBlocks, s.funcs, s.stem + ": one FUNC_BEGIN ... FUNC_END block per local function");
+
     std::cout << ((g_failures == before) ? "  OK: " : "  ERRORS: ")
               << lr.getTokens().size() << " tokens, " << ast.size() << " AST nodes, "
-              << t.symbols.size() << " symbols, " << t.scopes.size() << " scopes\n";
+              << t.symbols.size() << " symbols, " << t.scopes.size() << " scopes, "
+              << ir.size() << " IR instructions\n";
 }
 
 // Two-file program compiled by one icc invocation: multi_app imports multi_lib.sym
@@ -220,6 +265,30 @@ void verifyMultiFile(const std::string& outDir) {
         }
     }
     check(callResolved, "multi_app: call to manhattan resolves to imported FUNC_ID 0");
+
+    // Each unit emits its own .ir; multi_app calls the external manhattan and uses
+    // the imported struct Point through its file-local STRUCT_ID 0
+    AstReader libAst;
+    check(libAst.read(outDir + "/multi_lib.ast"), "multi_lib.ast readable");
+    SymReader libFull;
+    check(libFull.read(outDir + "/multi_lib.sym", static_cast<int>(libAst.getAstNodes().size())),
+          "multi_lib.sym readable with @TOTAL_NODES");
+    const std::vector<IRInstruction> libIr =
+        verifyIr(outDir, "multi_lib", libFull.getSymbolTable(), static_cast<int>(libAst.getAstNodes().size()));
+    const std::vector<IRInstruction> appIr = verifyIr(outDir, "multi_app", t, static_cast<int>(ar.getAstNodes().size()));
+    checkEq(libIr.size(), static_cast<std::size_t>(4), "multi_lib: 4 IR instructions");
+    checkEq(appIr.size(), static_cast<std::size_t>(10), "multi_app: 10 IR instructions");
+    bool externalCall = false;
+    bool importedField = false;
+    bool definesManhattan = false;
+    for (const IRInstruction& in : appIr) {
+        externalCall = externalCall || (in.opcode == "CALL" && in.arg1 == "fn:manhattan" && in.arg2 == "argc:2");
+        importedField = importedField || (in.opcode == "FIELD_STORE" && in.arg1 == "field:0:Point:0:x");
+        definesManhattan = definesManhattan || (in.opcode == "FUNC_BEGIN" && in.dest == "fn:manhattan");
+    }
+    check(externalCall, "multi_app.ir: CALL fn:manhattan argc:2 (external function)");
+    check(importedField, "multi_app.ir: FIELD_STORE through imported struct Point");
+    check(!definesManhattan, "multi_app.ir: the imported function has no FUNC_BEGIN block");
     std::cout << ((g_failures == before) ? "  OK" : "  ERRORS") << "\n";
 }
 
@@ -244,17 +313,18 @@ int main(int argc, char** argv) {
         return 2;
     }
     const std::string outDir = argv[1];
-    std::cout << "=== ICC Phase 2-3 Integration Verification (CLI output in '" << outDir << "') ===\n";
+    std::cout << "=== ICC Phase 2-4B Integration Verification (CLI output in '" << outDir << "') ===\n";
 
     const std::vector<Sample> samples = {
         {"examples/prog1_geometry.citu", "prog1_geometry", 122, 84,
-         {"STRUCT_DEF:Box", "FUNC_DEF:calcArea", "FUNC_DEF:scaleBox", "FUNC_DEF:main"}, 1, 3, 6, 9},
+         {"STRUCT_DEF:Box", "FUNC_DEF:calcArea", "FUNC_DEF:scaleBox", "FUNC_DEF:main"}, 1, 3, 6, 9, 37},
         {"examples/prog2_payroll.citu", "prog2_payroll", 141, 104,
-         {"STRUCT_DEF:Employee", "FUNC_DEF:computeBonus", "FUNC_DEF:main"}, 1, 2, 7, 7},
+         {"STRUCT_DEF:Employee", "FUNC_DEF:computeBonus", "FUNC_DEF:main"}, 1, 2, 7, 7, 44},
         {"examples/prog3_grades.citu", "prog3_grades", 144, 107,
-         {"STRUCT_DEF:Student", "FUNC_DEF:evaluateGrade", "FUNC_DEF:auditRecord", "FUNC_DEF:main"}, 1, 3, 9, 7},
-        {"tests/fixtures/min_return.citu", "min_return", 10, 7, {"FUNC_DEF:main"}, 0, 1, 1, 0},
-        {"tests/fixtures/computeHalf.citu", "computeHalf", 19, 14, {"FUNC_DEF:computeHalf"}, 0, 1, 1, 2}
+         {"STRUCT_DEF:Student", "FUNC_DEF:evaluateGrade", "FUNC_DEF:auditRecord", "FUNC_DEF:main"}, 1, 3, 9, 7, 46},
+        {"tests/fixtures/min_return.citu", "min_return", 10, 7, {"FUNC_DEF:main"}, 0, 1, 1, 0, 3},
+        {"tests/fixtures/computeHalf.citu", "computeHalf", 19, 14, {"FUNC_DEF:computeHalf"}, 0, 1, 1, 2, 5},
+        {"tests/fixtures/audit_module.citu", "audit_module", 27, 21, {"FUNC_DEF:auditRecord"}, 0, 1, 2, 2, 8}
     };
     for (const Sample& s : samples) {
         verifySample(outDir, s);
@@ -264,6 +334,8 @@ int main(int argc, char** argv) {
     verifyGolden(outDir + "/min_return.ast", "tests/golden/min_return.ast");
     verifyGolden(outDir + "/computeHalf.ast", "tests/golden/computeHalf.ast");
     verifyGolden(outDir + "/min_return.sym", "tests/golden/min_return.sym");
+    verifyGolden(outDir + "/computeHalf.ir", "tests/golden/computeHalf.ir");
+    verifyGolden(outDir + "/audit_module.ir", "tests/golden/audit_module.ir");
     verifyMultiFile(outDir);
 
     std::cout << "\n=== Summary: " << (g_checks - g_failures) << " checks passed, "

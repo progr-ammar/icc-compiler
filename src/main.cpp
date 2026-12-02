@@ -1,4 +1,4 @@
-// icc — ITU Compiler Collection command-line driver (Phases 2 and 3).
+// icc — ITU Compiler Collection command-line driver (Phases 2-3 and Phase 4 Stage 4B).
 //
 // Implements the file-decoupled front end of Specification v1.4, Section 1.1:
 //
@@ -6,6 +6,7 @@
 //   <prog>.lex  --LexReader--> Parser --> AstWriter --> <prog>.ast
 //   <prog>.ast (+ <prog>.lex, + earlier units' .sym)
 //       --AstReader / LexReader / SymReader--> SemanticAnalyzer --SymWriter--> <prog>.sym
+//   <prog>.ast + <prog>.sym --AstReader / SymReader--> IrBuilder --IrWriter--> <prog>.ir
 //
 // No stage receives another stage's in-memory data: each one is handed only file
 // paths and reconstructs its input with the matching Reader.
@@ -20,6 +21,7 @@
 
 #include "ast_reader.h"
 #include "ast_writer.h"
+#include "ir_builder.h"
 #include "lex_writer.h"
 #include "lexer.h"
 #include "parser.h"
@@ -28,7 +30,7 @@
 namespace {
 
 const char* const kVersion =
-    "icc 0.3.0 (Phases 2-3: Lexer, LL(1) Parser, AST, Semantic Analyzer; Citu spec v1.4)";
+    "icc 0.4.0 (Phases 2-4B: Lexer, LL(1) Parser, AST, Semantic Analyzer, IR Builder; Citu spec v1.4)";
 
 enum ExitCode {
     kExitOk = 0,
@@ -37,12 +39,12 @@ enum ExitCode {
     kExitIo = 3             // cannot read source / write intermediate file
 };
 
-enum class StopAfter { Lex, Parse, Sema };
+enum class StopAfter { Lex, Parse, Sema, Ir };
 
 struct Options {
     std::vector<std::string> inputs;
     std::string outDir;              // empty => alongside each source file
-    StopAfter stopAfter = StopAfter::Sema;
+    StopAfter stopAfter = StopAfter::Ir;
     bool quiet = false;
 };
 
@@ -53,20 +55,21 @@ void printUsage(std::ostream& os) {
           "  <file>.citu -> <file>.lex (Lexer + LexWriter)\n"
           "  <file>.lex  -> <file>.ast (LexReader + LL(1) Parser + AstWriter)\n"
           "  <file>.ast  -> <file>.sym (AstReader + Semantic Analyzer + SymWriter)\n"
+          "  <file>.ast + <file>.sym -> <file>.ir (AstReader + SymReader + IR Builder + IrWriter)\n"
           "Files on one command line form one program: each file imports Sections 1-2\n"
           "of the .sym files of the files before it, so providers must come first.\n"
-          "If a file fails semantic analysis, the files after it are not analyzed.\n"
+          "If a file fails semantic analysis or IR building, the files after it are not compiled.\n"
           "\n"
           "Options:\n"
-          "  -d, --out-dir <dir>     Write .lex/.ast/.sym into <dir> (must exist).\n"
+          "  -d, --out-dir <dir>     Write .lex/.ast/.sym/.ir into <dir> (must exist).\n"
           "                          Default: the directory of each source file.\n"
-          "  --stop-after <stage>    'lex', 'parse', or 'sema' (default).\n"
+          "  --stop-after <stage>    'lex', 'parse', 'sema', or 'ir' (default).\n"
           "  -q, --quiet             Print diagnostics only.\n"
           "  -h, --help              Show this help.\n"
           "  --version               Show version information.\n"
           "\n"
           "Exit status: 0 success, 1 lexical/syntax/semantic/format error, 2 usage error,\n"
-          "3 I/O error. Code generation, optimizers and '-o app.exe' are not part of\n"
+          "3 I/O error. Assembly code generation, optimizers and '-o app.exe' are not part of\n"
           "this build.\n";
 }
 
@@ -122,6 +125,7 @@ struct UnitPaths {
     std::string lex;
     std::string ast;
     std::string sym;
+    std::string ir;
 };
 
 UnitPaths unitPathsFor(const std::string& sourcePath, const Options& opts) {
@@ -134,6 +138,7 @@ UnitPaths unitPathsFor(const std::string& sourcePath, const Options& opts) {
     p.lex = joinDir(outDir, stem + ".lex");
     p.ast = joinDir(outDir, stem + ".ast");
     p.sym = joinDir(outDir, stem + ".sym");
+    p.ir = joinDir(outDir, stem + ".ir");
     return p;
 }
 
@@ -166,7 +171,7 @@ int parseArguments(int argc, char** argv, Options& opts, bool& exitEarly) {
         }
         if (arg == "--stop-after") {
             if (i + 1 >= argc) {
-                std::cerr << "icc: error: --stop-after requires 'lex', 'parse' or 'sema'\n";
+                std::cerr << "icc: error: --stop-after requires 'lex', 'parse', 'sema' or 'ir'\n";
                 return kExitUsage;
             }
             const std::string stage = argv[++i];
@@ -176,9 +181,11 @@ int parseArguments(int argc, char** argv, Options& opts, bool& exitEarly) {
                 opts.stopAfter = StopAfter::Parse;
             } else if (stage == "sema") {
                 opts.stopAfter = StopAfter::Sema;
+            } else if (stage == "ir") {
+                opts.stopAfter = StopAfter::Ir;
             } else {
                 std::cerr << "icc: error: unknown stage '" << stage
-                          << "' (expected 'lex', 'parse' or 'sema')\n";
+                          << "' (expected 'lex', 'parse', 'sema' or 'ir')\n";
                 return kExitUsage;
             }
             continue;
@@ -263,11 +270,15 @@ int runFrontEnd(const UnitPaths& p, const Options& opts, std::size_t& tokenCount
     return kExitOk;
 }
 
-void noteKeptStaleSym(const UnitPaths& p) {
-    if (fileExists(p.sym)) {
-        std::cerr << "icc: note: existing '" << p.sym << "' from an earlier run was left unchanged; "
+void noteKeptStale(const std::string& path, const UnitPaths& p) {
+    if (fileExists(path)) {
+        std::cerr << "icc: note: existing '" << path << "' from an earlier run was left unchanged; "
                      "it does not correspond to the current '" << p.source << "'\n";
     }
+}
+
+void noteKeptStaleSym(const UnitPaths& p) {
+    noteKeptStale(p.sym, p);
 }
 
 // Stage 3: .ast (+ .lex, + earlier .sym) -> .sym.
@@ -300,6 +311,35 @@ int runSemantic(const UnitPaths& p, const std::vector<std::string>& earlierSyms,
     return kExitOk;
 }
 
+// Stage 4B: .ast + .sym -> .ir (target-neutral IR, Decision C1 = Option A).
+// Same safe-write convention as the .sym: '<stem>.ir.tmp' is renamed over
+// '<stem>.ir' only after IrWriter succeeds; a failure never deletes an old .ir.
+int runIrBuild(const UnitPaths& p, std::size_t& instrCount) {
+    IrBuilder builder;
+    if (!builder.build(p.ast, p.sym)) {
+        std::cerr << builder.getErrorMessage() << "\n";
+        noteKeptStale(p.ir, p);
+        return builder.getErrorCode().empty() ? kExitIo : kExitCompileError;
+    }
+
+    const std::string tmp = p.ir + ".tmp";
+    std::remove(tmp.c_str());
+    if (!builder.writeIr(tmp)) {
+        std::remove(tmp.c_str());
+        std::cerr << "icc: error: " << builder.getErrorMessage() << "\n";
+        noteKeptStale(p.ir, p);
+        return builder.getErrorCode().empty() ? kExitIo : kExitCompileError;
+    }
+    std::remove(p.ir.c_str());
+    if (std::rename(tmp.c_str(), p.ir.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        std::cerr << "icc: error: cannot move '" << tmp << "' to '" << p.ir << "'\n";
+        return kExitIo;
+    }
+    instrCount = builder.getInstructions().size();
+    return kExitOk;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -327,23 +367,35 @@ int main(int argc, char** argv) {
         std::size_t nodes = 0;
         int status = runFrontEnd(p, opts, tokens, nodes);
         std::size_t symbols = 0;
-        if (status == kExitOk && opts.stopAfter == StopAfter::Sema) {
+        std::size_t instrs = 0;
+        const bool runSema = opts.stopAfter == StopAfter::Sema || opts.stopAfter == StopAfter::Ir;
+        const bool runIr = opts.stopAfter == StopAfter::Ir;
+        if (status == kExitOk && runSema) {
             status = runSemantic(p, earlierSyms, symbols);
-        } else if (status != kExitOk && opts.stopAfter == StopAfter::Sema) {
+            if (status != kExitOk && runIr) {
+                noteKeptStale(p.ir, p);
+            }
+        } else if (status != kExitOk && runSema) {
             noteKeptStaleSym(p);
+            if (runIr) {
+                noteKeptStale(p.ir, p);
+            }
+        }
+        if (status == kExitOk && runIr) {
+            status = runIrBuild(p, instrs);
         }
 
         if (status != kExitOk) {
             if (status > worst) {
                 worst = status;
             }
-            if (opts.stopAfter == StopAfter::Sema) {
+            if (runSema) {
                 semanticChainBroken = true;
             }
             continue;
         }
 
-        if (opts.stopAfter == StopAfter::Sema) {
+        if (runSema) {
             earlierSyms.push_back(p.sym);
         }
         if (!opts.quiet) {
@@ -351,8 +403,11 @@ int main(int argc, char** argv) {
             if (opts.stopAfter != StopAfter::Lex) {
                 std::cout << "; " << nodes << " AST nodes -> " << p.ast;
             }
-            if (opts.stopAfter == StopAfter::Sema) {
+            if (runSema) {
                 std::cout << "; " << symbols << " symbols -> " << p.sym;
+            }
+            if (runIr) {
+                std::cout << "; " << instrs << " IR instructions -> " << p.ir;
             }
             std::cout << "\n";
         }
