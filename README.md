@@ -7,7 +7,7 @@ The authoritative design document is the Phase 1 specification
 Every compiler phase talks to the next one **only through an intermediate file on
 disk** (Reader → Engine → Writer, spec §1.1). No phase hands C++ objects to another.
 
-## Current status: Phases 2, 3 and 4 complete
+## Current status: Phases 2, 3, 4 and 5 complete
 
 | Phase | Component | Status |
 | :--- | :--- | :--- |
@@ -19,8 +19,9 @@ disk** (Reader → Engine → Writer, spec §1.1). No phase hands C++ objects to
 | 4 | IR Builder → `.ir` (`.ast` + `.sym`) | Implemented and tested |
 | 4 | Structured-assembly structures and `.asm` I/O (AsmWriter, AsmReader) | Implemented and tested |
 | 4 | CodeGen 1 → `.cg1.asm` (32-bit x86 NASM, `.ir` + `.sym`) | Implemented and tested |
-| 2–4 | `icc` CLI driver (`.citu → .lex → .ast → .sym → .ir → .cg1.asm`) | Implemented and tested |
-| 5–8 | CodeGen 2 (`.cg2.asm`), Optimizer 1/2, linker / `.exe` | **Not implemented yet** |
+| 5 | CodeGen 2 → `.cg2.asm` (`.cg1.asm` only) | Implemented and tested |
+| 2–5 | `icc` CLI driver (`.citu → .lex → .ast → .sym → .ir → .cg1.asm → .cg2.asm`) | Implemented and tested |
+| 6–8 | Optimizer 1 (`.opt1.ir`), Optimizer 2 (`.opt2.asm`), linker / `.exe` | **Not implemented yet** |
 
 Decision C1 is locked to **Option A**: the IR is target-neutral, and Optimizer 1
 (Phase 6, not implemented yet) will work on `.ir` → `.opt1.ir`.
@@ -47,6 +48,11 @@ What is implemented, per the v1.4 specification:
   - **Comparisons:** `cmp`/`setcc`, signed or unsigned by type.
   - **Calls and exports:** arguments are pushed right to left and the caller cleans up with `add esp, 4P`. Every defined function gets `global`, and every called imported function gets `extern`.
   - **Memory map:** written in the `; @MEM_STRUCT` / `@MEM_FUNC` / `@MEM_SYM` / `@MEM_TEMP` header lines.
+- **CodeGen 2 (§5.6-E and its Phase 5 resolution):** reads only `.cg1.asm` and removes a temporary's stack-slot round trip when that is provably safe.
+  - **`eax` consumer:** the slot is stored and then immediately reloaded into `eax`, and it is accessed nowhere else. Both records are deleted.
+  - **`ecx` consumer:** the slot is stored, one plain load of the other operand into `eax` follows, and then the slot is reloaded into `ecx`. The store becomes `mov ecx, eax` and the reload is deleted.
+  - **Everything else keeps its slot and its `; @MEM_TEMP` line:** call arguments, values live across other computations, calls or divisions, and multi-use or unused values.
+  - The surviving slots are packed directly below the locals, and `; @MEM_FUNC` and the prologue `sub esp, N` are recomputed (`sub esp` is omitted when N is 0).
 - **File formats:** `.lex` (§5.2), `.ast` (§5.3), `.sym` (§5.4), `.ir`/`.opt1.ir` (§5.5) and the structured assembly format (§5.6-B), with full Reader validation.
   - AsmReader implements the complete §5.6-C protocol for every assembly tag (`ICC_CG1_ASM`, `ICC_CG2_ASM`, `ICC_OPT1_ASM`, `ICC_OPT2_ASM`, `ICC_LINKED_ASM`), so later phases can reuse it.
 
@@ -54,7 +60,7 @@ What is implemented, per the v1.4 specification:
 
 - `g++` with C++17 support (tested with MinGW-w64 `g++ 8.1.0`, i686).
 - GNU make: `make` from Git Bash/MSYS, or `mingw32-make` with a POSIX `sh` on `PATH`.
-- Optional: `nasm` on `PATH`. `make integration` then also checks that every generated `.cg1.asm` assembles with `nasm -f win32`. Nothing is linked.
+- Optional: `nasm` on `PATH`. `make integration` then also checks that every generated `.cg1.asm` and `.cg2.asm` assembles with `nasm -f win32`. Nothing is linked.
 
 ## Build
 
@@ -71,7 +77,7 @@ g++ -std=c++17 -Wall -Wextra -pedantic -Iinclude \
     src/parser.cpp src/ast_writer.cpp src/ast_reader.cpp \
     src/sym_schema.cpp src/sym_writer.cpp src/sym_reader.cpp src/semantic_analyzer.cpp \
     src/ir_schema.cpp src/ir_writer.cpp src/ir_reader.cpp src/ir_builder.cpp \
-    src/asm_schema.cpp src/asm_writer.cpp src/asm_reader.cpp src/codegen1.cpp \
+    src/asm_schema.cpp src/asm_writer.cpp src/asm_reader.cpp src/codegen1.cpp src/codegen2.cpp \
     src/main.cpp -o bin/icc
 ```
 
@@ -82,8 +88,8 @@ The code compiles with no warnings under `-std=c++17 -Wall -Wextra -pedantic`.
 ```text
 icc [options] <file.citu> [<file.citu> ...]
 
-  -d, --out-dir <dir>     write .lex/.ast/.sym/.ir/.cg1.asm into <dir> (must exist); default: next to each source
-  --stop-after <stage>    'lex', 'parse', 'sema', 'ir', or 'cg1' (default)
+  -d, --out-dir <dir>     write .lex/.ast/.sym/.ir/.cg1.asm/.cg2.asm into <dir> (must exist); default: next to each source
+  --stop-after <stage>    'lex', 'parse', 'sema', 'ir', 'cg1', or 'cg2' (default)
   -q, --quiet             print diagnostics only
   -h, --help / --version
 ```
@@ -94,7 +100,8 @@ Example:
 mkdir -p out
 ./bin/icc -d out tests/fixtures/computeHalf.citu
 # tests/fixtures/computeHalf.citu: 19 tokens -> out/computeHalf.lex; 14 AST nodes -> out/computeHalf.ast;
-#   2 symbols -> out/computeHalf.sym; 5 IR instructions -> out/computeHalf.ir; 17 asm records -> out/computeHalf.cg1.asm
+#   2 symbols -> out/computeHalf.sym; 5 IR instructions -> out/computeHalf.ir; 17 asm records -> out/computeHalf.cg1.asm;
+#   15 asm records -> out/computeHalf.cg2.asm
 ```
 
 Pipeline for each input:
@@ -109,6 +116,7 @@ Pipeline for each input:
    **SymWriter** then writes `<stem>.sym`.
 4. The **IrBuilder** reads `<stem>.ast` (**AstReader**) and `<stem>.sym` (**SymReader**), and **IrWriter** writes `<stem>.ir`.
 5. **CodeGen1** reads `<stem>.ir` (**IrReader**, checked against the `.sym`) and `<stem>.sym` (**SymReader**), and **AsmWriter** writes `<stem>.cg1.asm`.
+6. **CodeGen2** reads `<stem>.cg1.asm` (**AsmReader**), and **AsmWriter** writes `<stem>.cg2.asm`.
 
 **Multi-file programs.** The files on one command line form one program, compiled in order, and each file imports the structs and functions of the files before it. Providers must therefore come before consumers:
 
@@ -119,15 +127,15 @@ Pipeline for each input:
 - An imported struct or function appears in the importing `.sym` with `IS_EXTERNAL = 1` and its original `SOURCE_FILE`.
 - In the importing `.cg1.asm`, an imported function that is called is declared `extern`, and an imported struct has its `; @MEM_STRUCT` layout.
 - An earlier file's `main` is never imported.
-- Each file produces its own `.ir` and `.cg1.asm`. Merging modules belongs to Phase 8.
+- Each file produces its own `.ir`, `.cg1.asm` and `.cg2.asm`. Merging modules belongs to Phase 8.
 - If one file fails, the files after it are not compiled.
 
 Independent programs need one `icc` invocation each.
 
 **Outputs on failure.**
 - Stale `<stem>.lex`/`<stem>.ast` from a previous run are removed before a file is compiled.
-- `<stem>.sym`, `<stem>.ir` and `<stem>.cg1.asm` are written to `<name>.tmp` and renamed into place only after a successful write. A failed stage therefore never leaves a new or partial output file.
-- A pre-existing `.sym`, `.ir` or `.cg1.asm` from an earlier run is never deleted. It is left untouched, and `icc` prints a note that it does not correspond to the current source.
+- `<stem>.sym`, `<stem>.ir`, `<stem>.cg1.asm` and `<stem>.cg2.asm` are written to `<name>.tmp` and renamed into place only after a successful write. A failed stage therefore never leaves a new or partial output file.
+- A pre-existing `.sym`, `.ir`, `.cg1.asm` or `.cg2.asm` from an earlier run is never deleted. It is left untouched, and `icc` prints a note that it does not correspond to the current source.
 
 Exit status: `0` success, `1` lexical/syntax/semantic/format error, `2` usage error, `3` I/O error.
 Diagnostics use the specification's codes, for example:
@@ -150,7 +158,7 @@ make check         # both
 
 Run from the repository root. The suites read `examples/` and `tests/`. Scratch files go to these locations:
 - the Phase 2 and Stage 3A suites: `bin/`;
-- every later suite: its own directory under `build/` (`build/test_semantic/`, `build/test_ir/`, `build/test_ir_builder/`, `build/test_asm_io/`, `build/test_codegen1/`).
+- every later suite: its own directory under `build/` (`build/test_semantic/`, `build/test_ir/`, `build/test_ir_builder/`, `build/test_asm_io/`, `build/test_codegen1/`, `build/test_codegen2/`).
 
 | Suite | Covers |
 | :--- | :--- |
@@ -166,21 +174,22 @@ Run from the repository root. The suites read `examples/` and `tests/`. Scratch 
 | `tests/test_ir_builder.cpp` | golden `computeHalf.ir` and `audit_module.ir` byte-for-byte, every construct (nested `agar`/`magar`, `jabtak`, structs, calls, constants), multi-file programs, all samples re-read by IrReader, failures and reuse |
 | `tests/test_asm_io.cpp` | the four §5.6-F/§5.7-C assembly listings accepted and rewritten byte-for-byte, tolerated variations, header/framing/field-class errors, counts, escapes, every §5.6-C validation rule, writer validation and I/O, reuse |
 | `tests/test_codegen1.cpp` | golden `computeHalf.cg1.asm` byte-for-byte, the memory map and Phase 4 layout fields, arithmetic and division for every integer type, comparisons and branches, cdecl calls and `khali` functions, multi-file `extern`, all samples re-read by AsmReader, failures and reuse |
-| `tests/test_integration.cpp` | re-reads the CLI's real `.lex`/`.ast`/`.sym`/`.ir`/`.cg1.asm` output, checks §2 counts and `NODE_TYPES == @TOTAL_NODES`, compares byte-for-byte with the spec golden files in `tests/golden/`, checks the two-file program, and cross-checks against independent runs |
+| `tests/test_codegen2.cpp` | golden `computeHalf.cg2.asm` byte-for-byte, `eax` and `ecx` eliminations, retained and compacted temporaries (nested expressions, call arguments, values live across calls and divisions, multi-use and label-separated slots), 16-bit and unsigned arithmetic, control flow, all eight programs, `@MEM_FUNC` equal to the prologue, failures and reuse. Every `.cg2.asm` is executed next to its `.cg1.asm` by an x86 interpreter (`tests/asm_emulator.h`) and must return the same value, never access memory below `esp`, and keep the stack balanced. |
+| `tests/test_integration.cpp` | re-reads the CLI's real `.lex`/`.ast`/`.sym`/`.ir`/`.cg1.asm`/`.cg2.asm` output, checks §2 counts and `NODE_TYPES == @TOTAL_NODES`, compares byte-for-byte with the spec golden files in `tests/golden/`, checks the two-file program, and cross-checks against independent runs |
 
 The `integration` target also checks the CLI on failing inputs:
 - lexical, syntax and semantic errors;
-- that a pre-existing `.sym`, `.ir` and `.cg1.asm` are preserved;
+- that a pre-existing `.sym`, `.ir`, `.cg1.asm` and `.cg2.asm` are preserved;
 - that a failure stops the later files of a multi-file program;
 - every `--stop-after` stage;
 - usage errors.
 
-When `nasm` is on `PATH`, it also assembles every generated `.cg1.asm` with `nasm -f win32`.
+When `nasm` is on `PATH`, it also assembles every generated `.cg1.asm` and `.cg2.asm` with `nasm -f win32`.
 
 **Golden files.**
 - `tests/golden/` holds the complete listings of the specification.
-- The `.cg2.asm`, `.opt2.asm` and `.linked.asm` listings are used only as AsmReader/AsmWriter fixtures until Phases 5–8 exist.
-- In `computeHalf.cg1.asm`, the three COMMENT fields that mention `%t0` are stored as `%25t0`, because §5.1 makes every COMMENT a Class A (percent-escaped) field. They decode to the text shown in §5.6-F.
+- `computeHalf.cg2.asm` is reproduced byte-for-byte by CodeGen 2. The `.opt2.asm` and `.linked.asm` listings are used only as AsmReader/AsmWriter fixtures until Phases 7–8 exist.
+- In `computeHalf.cg1.asm`, the three COMMENT fields that mention `%t0` are stored as `%25t0`, because §5.1 makes every COMMENT a Class A (percent-escaped) field. The §5.6-F listing in the specification is written the same way.
 
 Expected sample results (spec §2):
 
@@ -197,15 +206,16 @@ include/   headers: token.h, ast.h, lexer.h, lex_writer.h, lex_reader.h, parser.
            ast_schema.h, ast_writer.h, ast_reader.h, sym.h, sym_schema.h,
            sym_writer.h, sym_reader.h, semantic_analyzer.h, ir.h, ir_schema.h,
            ir_writer.h, ir_reader.h, ir_builder.h, asm.h, asm_schema.h,
-           asm_writer.h, asm_reader.h, codegen1.h
+           asm_writer.h, asm_reader.h, codegen1.h, codegen2.h
 src/       lexer.cpp, lex_writer.cpp, lex_reader.cpp, parser.cpp,
            ast_schema.cpp (shared §4.2 node schema), ast_writer.cpp, ast_reader.cpp,
            sym_schema.cpp (shared §5.4 rules), sym_writer.cpp, sym_reader.cpp,
            semantic_analyzer.cpp, ir_schema.cpp (shared §5.5 rules), ir_writer.cpp,
            ir_reader.cpp, ir_builder.cpp, asm_schema.cpp (shared §5.6-C rules),
-           asm_writer.cpp, asm_reader.cpp, codegen1.cpp, main.cpp (CLI)
+           asm_writer.cpp, asm_reader.cpp, codegen1.cpp, codegen2.cpp, main.cpp (CLI)
 tests/     unit suites, test_integration.cpp, sym_test_support.h, ir_test_support.h,
-           asm_test_support.h, fixtures/ (inputs), golden/ (spec §5.2-§5.7 files)
+           asm_test_support.h, asm_emulator.h (x86 interpreter for the CodeGen 2 tests),
+           fixtures/ (inputs), golden/ (spec §5.2-§5.7 files)
 examples/  the three specification sample programs
 doc/       Phase 1 specification (v1.4)
 bin/       build output (icc); build/ holds objects, test binaries and test scratch output
