@@ -260,8 +260,13 @@ bool validateModule(const AsmModule& m, const Context& ctx, Violation& out) {
             return false;
         }
     }
-    if (!m.memTemps.empty() && m.format != "ICC_CG1_ASM") {
-        return fail(out, -1, "@MEM_TEMP lines exist only in .cg1.asm (temporaries have no slots in " + m.format + ")");
+    // Section 5.6-B (Phase 5 resolution): @MEM_TEMP is present while an IR temporary
+    // still occupies a stack slot -- every temporary in .cg1.asm, and the temporaries
+    // CodeGen 2 keeps in memory in .cg2.asm. The specification does not define
+    // @MEM_TEMP for .opt1.asm, .opt2.asm or .linked.asm (Phases 6-8), so it stays
+    // rejected there.
+    if (!m.memTemps.empty() && m.format != "ICC_CG1_ASM" && m.format != "ICC_CG2_ASM") {
+        return fail(out, -1, "@MEM_TEMP lines are defined only for .cg1.asm and .cg2.asm, not for " + m.format);
     }
     for (const MemTempInfo& t : m.memTemps) {
         const std::string what = "@MEM_TEMP " + t.tempName;
