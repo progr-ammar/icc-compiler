@@ -1012,7 +1012,7 @@ Assembly stage files and their tags: `.cg1.asm` (`ICC_CG1_ASM`), `.cg2.asm` (`IC
   `; @MEM_STRUCT | STRUCT_NAME | TOTAL_SLOT_BYTES | FIELD_LAYOUT` (field layout is Class C, e.g. `width:0:4,height:4:4`)
   `; @MEM_FUNC | FUNC_NAME | STACK_FRAME_BYTES`
   `; @MEM_SYM | SYM_ID | IDENT_NAME | ENCLOSING_FUNC | ARCH_BYTE_SIZE | EBP_OFFSET`
-  `; @MEM_TEMP | TEMP_NAME | ENCLOSING_FUNC | ARCH_BYTE_SIZE | EBP_OFFSET` (present only while IR temporaries have stack slots, i.e. in `.cg1.asm`)
+  `; @MEM_TEMP | TEMP_NAME | ENCLOSING_FUNC | ARCH_BYTE_SIZE | EBP_OFFSET` (present whenever an IR temporary still occupies a stack slot: in `.cg1.asm` for every temporary, and in `.cg2.asm` for each temporary that CodeGen 2 keeps in memory, Section 5.6-E; this section does not define `; @MEM_TEMP` for `.opt1.asm`, `.opt2.asm` or `.linked.asm`)
   `; @END_FILE`
 - **Counted payload lines (`REC_ID` `0 .. M-1`):**
   1. `<nasm_directive> ; @DIR | REC_ID | DIR_KIND | SYM_NAME | COMMENT` (5 pipe-separated fields)
@@ -1035,6 +1035,13 @@ Assembly stage files and their tags: `.cg1.asm` (`ICC_CG1_ASM`), `.cg2.asm` (`IC
 
 #### E. Phase 5 and Phase 7 Rules
 - **CodeGen 2** replaces the temporary-slot round trips of CodeGen 1 by keeping a value in its register when its single consumer is the next instruction, removes the corresponding `; @MEM_TEMP` lines and `sub esp` bytes, and rewrites `; @MEM_FUNC` accordingly.
+- **Phase 5 resolution (temporaries that cannot stay in a register).** Version 1.4 originally allowed `; @MEM_TEMP` only in `.cg1.asm` (Section 5.6-B), while the CodeGen 2 rule above removes only temporaries whose single consumer is the next instruction. The two rules contradicted each other for any other temporary, such as the arguments of `calcArea ( myBox.width , myBox.height )` in Section 2.1. Phase 5 resolves this as follows (Section 5.6-B was amended to match). A temporary whose value is still needed after other instructions have run keeps its stack slot and its `; @MEM_TEMP` line in `.cg2.asm`. Examples: the arguments of a call, which are pushed only when the `call` is emitted; the left operand of `(a + b) * (c - d)`, which is live while `c - d` is computed; and any value live across a `call` (`eax`, `ecx` and `edx` are caller-saved) or an `idiv`/`div` (which overwrites `eax` and `edx`). The same applies to a temporary that is read more than once or never read. Only the following round trips are removed, because each one provably leaves every register, flag and memory value that is later read unchanged:
+  1. **`eax` consumer:** the store `mov dword [t], eax` is immediately followed by the reload `mov eax, dword [t]` (no label or other record in between), and these are the only two accesses to slot `t`. Both records are deleted.
+  2. **`ecx` consumer:** the store `mov dword [t], eax` is followed by exactly one load of the consumer's other operand into `eax` (`mov`, `movsx` or `movzx` from an immediate or an `[ebp ± k]` operand), then by the reload `mov ecx, dword [t]`, and these are the only two accesses to slot `t`. The store becomes `mov ecx, eax` and the reload is deleted.
+
+  The surviving temporaries are then renumbered into consecutive 4-byte slots directly below the function's locals, in `%t` order, and every `[ebp - k]` operand that names them is rewritten. `; @MEM_FUNC` and the prologue `sub esp, N` both equal the new frame size, and `sub esp` is omitted when `N = 0`. In the record that receives an eliminated value, a `store into <x>` comment becomes `store <what> into <x>` (for example `store quotient into res`, Section 5.6-F).
+
+  This resolution covers `.cg2.asm` only. The Optimizer 2 rules and the merging rules of Section 5.7-B (which copy `; @MEM_STRUCT`, `; @MEM_FUNC` and `; @MEM_SYM`) do not yet say how a temporary kept in memory is carried into `.opt2.asm` and `.linked.asm`. Phases 7 and 8 must settle that; until then `AsmReader` rejects `; @MEM_TEMP` in those files.
 - **Optimizer 2** (x86-specific): unsigned multiplication or division by $2^k$ $\rightarrow$ `shl`/`shr` by $k$ (`uint32` on `eax`, `uint16` on `ax`); signed multiplication by $2^k$ $\rightarrow$ `shl`; `mov reg, 0` $\rightarrow$ `xor reg, reg` (only where flags are not live); forwarding of a 32-bit `mov [m], r` immediately followed by `mov r, [m]` (the reload is deleted; for `char`/16-bit slots the reload is kept because it re-normalizes the value); loop-counter register promotion (callee-saved registers must be saved and restored). **Signed division by a power of two is never replaced by `sar`**, because arithmetic shift rounds toward negative infinity whereas `idiv` truncates toward zero.
 
 #### F. Complete `computeHalf` Assembly Chain (Option A; source and IR above)
@@ -1054,13 +1061,13 @@ Assembly stage files and their tags: `.cg1.asm` (`ICC_CG1_ASM`), `.cg2.asm` (`IC
   computeHalf:                   ; @LBL | 2 | computeHalf | FUNC_ENTRY | computeHalf | 1 | entry label
   push ebp                       ; @INS | 3 | push | ebp | @NONE | @NONE | 1 | save ebp
   mov ebp, esp                   ; @INS | 4 | mov | ebp | esp | @NONE | 1 | set frame pointer
-  sub esp, 8                     ; @INS | 5 | sub | esp | 8 | @NONE | 1 | allocate res and %t0
+  sub esp, 8                     ; @INS | 5 | sub | esp | 8 | @NONE | 1 | allocate res and %25t0
   mov eax, dword [ebp + 8]       ; @INS | 6 | mov | eax | dword [ebp + 8] | uint32 | 9 | load base
   mov ecx, 2                     ; @INS | 7 | mov | ecx | 2 | uint32 | 9 | load divisor 2
   xor edx, edx                   ; @INS | 8 | xor | edx | edx | uint32 | 9 | zero upper 32 bits
   div ecx                        ; @INS | 9 | div | ecx | @NONE | uint32 | 9 | unsigned divide edx:eax by ecx
-  mov dword [ebp - 8], eax       ; @INS | 10 | mov | dword [ebp - 8] | eax | uint32 | 9 | store quotient in %t0
-  mov eax, dword [ebp - 8]       ; @INS | 11 | mov | eax | dword [ebp - 8] | uint32 | 7 | load %t0
+  mov dword [ebp - 8], eax       ; @INS | 10 | mov | dword [ebp - 8] | eax | uint32 | 9 | store quotient in %25t0
+  mov eax, dword [ebp - 8]       ; @INS | 11 | mov | eax | dword [ebp - 8] | uint32 | 7 | load %25t0
   mov dword [ebp - 4], eax       ; @INS | 12 | mov | dword [ebp - 4] | eax | uint32 | 7 | store into res
   mov eax, dword [ebp - 4]       ; @INS | 13 | mov | eax | dword [ebp - 4] | uint32 | 12 | load return value res
   mov esp, ebp                   ; @INS | 14 | mov | esp | ebp | @NONE | 12 | restore esp
@@ -1068,6 +1075,7 @@ Assembly stage files and their tags: `.cg1.asm` (`ICC_CG1_ASM`), `.cg2.asm` (`IC
   ret                            ; @INS | 16 | ret | @NONE | @NONE | uint32 | 12 | return to caller
   ; @END_FILE
   ```
+  `COMMENT` is a Class A field (Section 5.1), so the `%` in the comments of records 5, 10 and 11 is serialized as `%25`: the lines store `allocate res and %25t0`, `store quotient in %25t0` and `load %25t0`, which `AsmReader` decodes to the comment texts `allocate res and %t0`, `store quotient in %t0` and `load %t0`. (An unescaped `%t0` in a `COMMENT` would be rejected with `FATAL_IO_MALFORMED_ESCAPE`.) The `%t0` in `; @MEM_TEMP` is a Class D `TEMP_NAME` and is written raw.
 
 - **2. `computeHalf.cg2.asm` (15 counted records `0..14`; the `%t0` slot is gone):**
   ```nasm
