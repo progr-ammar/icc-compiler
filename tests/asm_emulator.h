@@ -47,6 +47,21 @@ public:
         }
     }
 
+    // Every mnemonic this interpreter executes; anything else stops a run with an
+    // "unsupported instruction" error, so coverage gaps are reported, never skipped
+    static bool supports(const std::string& op) {
+        static const char* const kOps[] = {"push", "pop", "mov", "movsx", "movzx", "add", "sub", "imul", "xor",
+                                           "cdq", "cwd", "cwde", "idiv", "div", "cmp", "sete", "setne", "setl",
+                                           "setge", "setle", "setg", "setb", "setae", "setbe", "seta", "je",
+                                           "jmp", "call", "ret"};
+        for (const char* k : kOps) {
+            if (op == k) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     Result call(const std::string& func, const std::vector<uint32_t>& args, long maxSteps = 2000000) {
         Result res;
         const auto e = entry_.find(func);

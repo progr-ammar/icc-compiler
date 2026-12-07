@@ -1,4 +1,5 @@
-// Phase 2 + Phase 3 + Phase 4 (Stages 4B and 4C) + Phase 5 integration verifier.
+// Phase 2 + Phase 3 + Phase 4 (Stages 4B and 4C) + Phase 5 + Phase 6 integration verifier.
+// Option A pipeline: .ir -> Optimizer 1 -> .opt1.ir -> CodeGen 1 -> .cg1.asm -> CodeGen 2 -> .cg2.asm.
 //
 // Usage: test_integration <dir-with-icc-output>
 //
@@ -28,6 +29,7 @@
 #include "ir.h"
 #include "ir_builder.h"
 #include "ir_reader.h"
+#include "optimizer1.h"
 #include "ir_schema.h"
 #include "asm.h"
 #include "asm_reader.h"
@@ -128,6 +130,34 @@ std::vector<IRInstruction> verifyIr(const std::string& outDir, const std::string
 // The .cg1.asm written by the CLI: AsmReader with the .ast node count, LF only,
 // no leftover .cg1.asm.tmp, and identical to an independent CodeGen1 run.
 // Returns the module read from disk.
+// The .opt1.ir written by the CLI: IrReader (tag ICC_OPT1_IR) with the module's .sym
+// and .ast node count, LF only, no leftover .opt1.ir.tmp, never longer than the .ir,
+// and identical to an independent Optimizer1 run on the CLI's .ir and .sym.
+std::vector<IRInstruction> verifyOpt1(const std::string& outDir, const std::string& stem, const SymbolTable& symbols,
+                                      int totalNodes, std::size_t irSize) {
+    const std::string path = outDir + "/" + stem + ".opt1.ir";
+    ir_schema::Context c;
+    c.symbols = &symbols;
+    c.totalAstNodes = totalNodes;
+    IrReader reader;
+    check(reader.read(path, c), "IrReader accepts " + path + " (" + reader.getErrorMessage() + ")");
+    checkEq(reader.getFormatTag(), std::string("ICC_OPT1_IR"), stem + ": .opt1.ir tag");
+    checkEq(reader.getSourceFilename(), stem + ".citu", stem + ": .opt1.ir @SOURCE");
+    check(reader.getInstructions().size() <= irSize, stem + ": .opt1.ir is never longer than the .ir");
+    std::string raw;
+    check(readFile(path, raw) && raw.find('\r') == std::string::npos, stem + ": .opt1.ir uses LF line endings");
+    std::string leftover;
+    check(!readFile(path + ".tmp", leftover), stem + ": no leftover .opt1.ir.tmp");
+    Optimizer1 optimizer;
+    const std::string ref = outDir + "/" + stem + ".ref.opt1.ir";
+    check(optimizer.optimize(outDir + "/" + stem + ".ir", outDir + "/" + stem + ".sym") && optimizer.writeOpt1(ref),
+          stem + ": independent Optimizer 1 run (" + optimizer.getErrorMessage() + ")");
+    std::string refText;
+    check(readFile(ref, refText) && refText == raw, stem + ": CLI .opt1.ir equals independent Optimizer1 run");
+    std::remove(ref.c_str());
+    return reader.getInstructions();
+}
+
 AsmModule verifyCg1(const std::string& outDir, const std::string& stem, int totalNodes) {
     const std::string asmPath = outDir + "/" + stem + ".cg1.asm";
     asm_schema::Context c;
@@ -144,7 +174,7 @@ AsmModule verifyCg1(const std::string& outDir, const std::string& stem, int tota
 
     CodeGen1 codegen;
     const std::string refAsm = outDir + "/" + stem + ".ref.cg1.asm";
-    check(codegen.generate(outDir + "/" + stem + ".ir", outDir + "/" + stem + ".sym") && codegen.writeAsm(refAsm),
+    check(codegen.generate(outDir + "/" + stem + ".opt1.ir", outDir + "/" + stem + ".sym") && codegen.writeAsm(refAsm),
           stem + ": independent CodeGen 1 run (" + codegen.getErrorMessage() + ")");
     std::string refText;
     check(readFile(refAsm, refText) && refText == rawAsm, stem + ": CLI .cg1.asm equals independent CodeGen1 run");
@@ -317,6 +347,9 @@ void verifySample(const std::string& outDir, const Sample& s) {
     }
     checkEq(funcBlocks, s.funcs, s.stem + ": one FUNC_BEGIN ... FUNC_END block per local function");
 
+    // 8b. The .opt1.ir written by the CLI (Phase 6), which CodeGen 1 lowers (Option A)
+    const std::vector<IRInstruction> opt1 = verifyOpt1(outDir, s.stem, t, static_cast<int>(ast.size()), ir.size());
+
     // 9. The .cg1.asm written by the CLI (Stage 4C)
     const AsmModule cg1 = verifyCg1(outDir, s.stem, static_cast<int>(ast.size()));
     checkEq(cg1.memFuncs.size(), s.funcs, s.stem + ": one @MEM_FUNC per local function");
@@ -331,7 +364,8 @@ void verifySample(const std::string& outDir, const Sample& s) {
     std::cout << ((g_failures == before) ? "  OK: " : "  ERRORS: ")
               << lr.getTokens().size() << " tokens, " << ast.size() << " AST nodes, "
               << t.symbols.size() << " symbols, " << t.scopes.size() << " scopes, "
-              << ir.size() << " IR instructions, " << cg1.records.size() << " .cg1.asm records, "
+              << ir.size() << " IR instructions, " << opt1.size() << " optimized, " << cg1.records.size()
+              << " .cg1.asm records, "
               << cg2.records.size() << " .cg2.asm records, " << cg2.memTemps.size() << " retained temporaries\n";
 }
 
@@ -394,6 +428,8 @@ void verifyMultiFile(const std::string& outDir) {
 
     // Each unit emits its own .cg1.asm: multi_lib exports manhattan, multi_app
     // declares it EXTERN and calls it, and lays out the imported struct Point
+    verifyOpt1(outDir, "multi_lib", libFull.getSymbolTable(), static_cast<int>(libAst.getAstNodes().size()), libIr.size());
+    verifyOpt1(outDir, "multi_app", t, static_cast<int>(ar.getAstNodes().size()), appIr.size());
     const AsmModule libAsm = verifyCg1(outDir, "multi_lib", static_cast<int>(libAst.getAstNodes().size()));
     const AsmModule appAsm = verifyCg1(outDir, "multi_app", static_cast<int>(ar.getAstNodes().size()));
     checkEq(countDirectives(libAsm, "GLOBAL"), static_cast<std::size_t>(1), "multi_lib.cg1.asm: GLOBAL manhattan");
@@ -464,6 +500,7 @@ int main(int argc, char** argv) {
     verifyGolden(outDir + "/min_return.sym", "tests/golden/min_return.sym");
     verifyGolden(outDir + "/computeHalf.ir", "tests/golden/computeHalf.ir");
     verifyGolden(outDir + "/audit_module.ir", "tests/golden/audit_module.ir");
+    verifyGolden(outDir + "/audit_module.opt1.ir", "tests/golden/audit_module.opt1.ir");
     verifyGolden(outDir + "/computeHalf.cg1.asm", "tests/golden/computeHalf.cg1.asm");
     verifyGolden(outDir + "/computeHalf.cg2.asm", "tests/golden/computeHalf.cg2.asm");
     verifyMultiFile(outDir);
