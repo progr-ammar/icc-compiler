@@ -1012,7 +1012,7 @@ Assembly stage files and their tags: `.cg1.asm` (`ICC_CG1_ASM`), `.cg2.asm` (`IC
   `; @MEM_STRUCT | STRUCT_NAME | TOTAL_SLOT_BYTES | FIELD_LAYOUT` (field layout is Class C, e.g. `width:0:4,height:4:4`)
   `; @MEM_FUNC | FUNC_NAME | STACK_FRAME_BYTES`
   `; @MEM_SYM | SYM_ID | IDENT_NAME | ENCLOSING_FUNC | ARCH_BYTE_SIZE | EBP_OFFSET`
-  `; @MEM_TEMP | TEMP_NAME | ENCLOSING_FUNC | ARCH_BYTE_SIZE | EBP_OFFSET` (present whenever an IR temporary still occupies a stack slot: in `.cg1.asm` for every temporary, and in `.cg2.asm` for each temporary that CodeGen 2 keeps in memory, Section 5.6-E; this section does not define `; @MEM_TEMP` for `.opt1.asm`, `.opt2.asm` or `.linked.asm`)
+  `; @MEM_TEMP | TEMP_NAME | ENCLOSING_FUNC | ARCH_BYTE_SIZE | EBP_OFFSET` (present whenever an IR temporary still occupies a stack slot: in `.cg1.asm` for every temporary, and in `.cg2.asm` and `.opt2.asm` for each temporary that CodeGen 2 keeps in memory, Section 5.6-E; Optimizer 2 copies these lines unchanged; this section does not define `; @MEM_TEMP` for `.opt1.asm` or `.linked.asm`)
   `; @END_FILE`
 - **Counted payload lines (`REC_ID` `0 .. M-1`):**
   1. `<nasm_directive> ; @DIR | REC_ID | DIR_KIND | SYM_NAME | COMMENT` (5 pipe-separated fields)
@@ -1041,8 +1041,31 @@ Assembly stage files and their tags: `.cg1.asm` (`ICC_CG1_ASM`), `.cg2.asm` (`IC
 
   The surviving temporaries are then renumbered into consecutive 4-byte slots directly below the function's locals, in `%t` order, and every `[ebp - k]` operand that names them is rewritten. `; @MEM_FUNC` and the prologue `sub esp, N` both equal the new frame size, and `sub esp` is omitted when `N = 0`. In the record that receives an eliminated value, a `store into <x>` comment becomes `store <what> into <x>` (for example `store quotient into res`, Section 5.6-F).
 
-  This resolution covers `.cg2.asm` only. The Optimizer 2 rules and the merging rules of Section 5.7-B (which copy `; @MEM_STRUCT`, `; @MEM_FUNC` and `; @MEM_SYM`) do not yet say how a temporary kept in memory is carried into `.opt2.asm` and `.linked.asm`. Phases 7 and 8 must settle that; until then `AsmReader` rejects `; @MEM_TEMP` in those files.
+  This resolution covers `.cg2.asm`; Phase 7 extends it to `.opt2.asm` (below). The merging rules of Section 5.7-B (which copy `; @MEM_STRUCT`, `; @MEM_FUNC` and `; @MEM_SYM`) do not yet say how a temporary kept in memory is carried into `.linked.asm`. Phase 8 must settle that; until then `AsmReader` rejects `; @MEM_TEMP` in `.linked.asm`.
 - **Optimizer 2** (x86-specific): unsigned multiplication or division by $2^k$ $\rightarrow$ `shl`/`shr` by $k$ (`uint32` on `eax`, `uint16` on `ax`); signed multiplication by $2^k$ $\rightarrow$ `shl`; `mov reg, 0` $\rightarrow$ `xor reg, reg` (only where flags are not live); forwarding of a 32-bit `mov [m], r` immediately followed by `mov r, [m]` (the reload is deleted; for `char`/16-bit slots the reload is kept because it re-normalizes the value); loop-counter register promotion (callee-saved registers must be saved and restored). **Signed division by a power of two is never replaced by `sar`**, because arithmetic shift rounds toward negative infinity whereas `idiv` truncates toward zero.
+- **Phase 7 resolutions (Optimizer 2).** Optimizer 2 reads only `<prog>.cg2.asm` (through `AsmReader`) and writes `<prog>.opt2.asm` (`ICC_OPT2_ASM`, through `AsmWriter`). Each rule below is applied only when its preconditions are proved. The proof uses a backward liveness analysis over each function's records for `ecx`, `edx` and `EFLAGS`, with these conventions:
+  - labels start blocks; `je` has two successors and `jmp` one, and loop back-edges are followed;
+  - a `call` clobbers `eax`, `ecx`, `edx` and `EFLAGS`;
+  - at a `ret` only `eax` is live;
+  - an instruction the analysis does not know is assumed to read every tracked register.
+  1. **Unsigned multiplication by $2^k$:** `mov ecx, 2^k` immediately followed by `imul eax, ecx` (`uint32`, $1 \le k \le 31$) or `imul ax, cx` (`uint16`, $1 \le k \le 15$; the following `movzx eax, ax` is kept) becomes `shl eax, k` / `shl ax, k`. Requires `ecx` and `EFLAGS` dead after the `imul`.
+  2. **Signed multiplication by $2^k$:** the same pattern for `int32` (`shl eax, k`, $1 \le k \le 31$) and `int16` (`shl ax, k`, $1 \le k \le 15$; the following `cwde` is kept), with the same preconditions. The low bits of a two's-complement product equal the shifted value.
+  3. **Unsigned division by $2^k$:** `mov ecx, 2^k` / `xor edx, edx` / `div ecx` (`uint32`, $1 \le k \le 31$) becomes `shr eax, k`. The 16-bit form `mov ecx, 2^k` / `xor dx, dx` / `div cx` (`uint16`, $1 \le k \le 15$; the following `movzx eax, ax` is kept) becomes `shr ax, k`. Requires `ecx`, `edx` and `EFLAGS` dead after the `div`. `idiv`, `cdq` and `cwd` are never rewritten.
+  4. **Store/reload forwarding:** `mov dword [m], r` immediately followed by `mov r, dword [m]` (same register, same address, no label between them) deletes the reload and keeps the store. `byte`/`word` reloads are never forwarded.
+  5. **`mov reg, 0` → `xor reg, reg`:** applied only where `EFLAGS` are dead after the instruction.
+  6. **Loop-counter promotion (conservative 32-bit definition):**
+     - **Eligible candidate:** a single scalar 32-bit local: a 4-byte `; @MEM_SYM` at a negative `EBP_OFFSET`, and not a struct. The function must not already use `ebx`. The local must be referenced inside a loop (between a label and a later `jmp` back to that label). Every memory reference to it in the function must be an exact `dword [ebp - k]` operand of a `mov` load or store, and no other operand may overlap its slot.
+     - **Choice:** at most one candidate per function is promoted to `ebx`, for the whole function: the one with the most references inside loops, and the lowest `SYM_ID` on a tie.
+     - **Saving `ebx`:** `push ebx` is emitted immediately after `sub esp, N` (after `mov ebp, esp` when `N = 0`), and `pop ebx` immediately before every `mov esp, ebp`.
+     - **Rewriting:** every `dword [ebp - k]` operand of the local becomes `ebx`, and any resulting `mov ebx, ebx` is deleted.
+     - **Unchanged:** the local's stack slot, `; @MEM_SYM`, `; @MEM_FUNC` and `sub esp, N`.
+     - **Never promoted:** 16-bit and `char` locals, parameters and struct variables. Because `.cg2.asm` alone cannot tell a one-field 4-byte struct from a 32-bit scalar, a module that declares a 4-byte `; @MEM_STRUCT` promotes nothing.
+  7. **Records and comments:**
+     - A replacing `shl`/`shr` takes the `DATA_TYPE` and `AST_NODE_ID` of the `imul`/`div` it replaces, with the comment `unsigned divide by <2^k> via shift` (or `unsigned`/`signed multiply by <2^k> via shift`).
+     - A forwarded store's comment becomes `store into <name>; <r> already holds the <what>`, where `<name>` is the destination the store's comment names (`... into <name>`), or else the symbol or temporary at that offset, and `<what>` is the deleted reload's comment without its leading `load ` and trailing ` <name>` (`value` when nothing remains).
+     - Every other kept record is unchanged, and `REC_ID` and `@TOTAL_RECORDS` are renumbered.
+     - These conventions reproduce `computeHalf.opt2.asm` (Section 5.6-F).
+  8. **`min_return.linked.asm` (Section 5.7-C):** rule 5 turns the `mov eax, 0` of `min_return`'s `main` into `xor eax, eax` in `min_return.opt2.asm`. The Section 5.7-C listing still shows `mov eax, 0`; it will be reconciled in Phase 8.
 
 #### F. Complete `computeHalf` Assembly Chain (Option A; source and IR above)
 `computeHalf.citu` has `base` at `[ebp + 8]`, local `res` at `[ebp - 4]`; in `.cg1.asm` the temporary `%t0` has the extra slot `[ebp - 8]`, so `N = 8`.
@@ -1149,7 +1172,7 @@ For $K$ input modules $M_0, \dots, M_{K-1}$ in command-line order:
 6. **Renumbering:** all records are renumbered contiguously from `0`, and `@TOTAL_RECORDS` is written, so the linked file is itself a valid structured assembly file passing `AsmReader`.
 
 #### C. Complete `min_return.linked.asm` (15 counted records `0..14`)
-Built from `min_return.citu` (Section 5.2); `main` has no locals, so its frame size is `0` and no `sub esp` is emitted.
+Built from `min_return.citu` (Section 5.2); `main` has no locals, so its frame size is `0` and no `sub esp` is emitted. (Phase 7 note: Optimizer 2 rule 5 of Section 5.6-E emits `xor eax, eax` for record 7's `mov eax, 0`; this listing will be reconciled in Phase 8.)
 ```nasm
 ; @FORMAT | ICC_LINKED_ASM | v1.0
 ; @SOURCE | min_return.citu
