@@ -315,18 +315,22 @@ void testAIO7_Invariants(TestContext& ctx) {
     expectReaderError(ctx, mutate(ctx, g, "; @MEM_FUNC | computeHalf | 8", "; @MEM_FUNC | computeHalf | 8\n; @MEM_FUNC | ghost | 0",
                                   "AIO7"), kInv, "AIO7_mem_func_without_label");
     expectReaderError(ctx, mutate(ctx, g, "; @MEM_TEMP | %t0", "; @MEM_TEMP | %x0", "AIO7"), kInv, "AIO7_bad_temp_name");
-    // Phase 5 resolution of Section 5.6-B: a temporary that CodeGen 2 keeps in memory
-    // keeps its @MEM_TEMP line in .cg2.asm, fully validated. The specification does not
-    // define @MEM_TEMP for .opt1.asm, .opt2.asm or .linked.asm, so it stays rejected there
+    // Phase 5 / Phase 7 resolutions of Section 5.6-B: a temporary that CodeGen 2 keeps in
+    // memory keeps its @MEM_TEMP line in .cg2.asm and .opt2.asm, fully validated. The
+    // specification does not define @MEM_TEMP for .opt1.asm or .linked.asm (still rejected)
     AsmReader spillReader;
     const std::string spill = "; @MEM_SYM | 1 | res | computeHalf | 4 | -4\n; @MEM_TEMP | %t0 | computeHalf | 4 | -8";
     const std::string cg2Spill = mutate(ctx, mutate(ctx, c2, "; @MEM_FUNC | computeHalf | 4", "; @MEM_FUNC | computeHalf | 8",
                                                     "AIO7"), "; @MEM_SYM | 1 | res | computeHalf | 4 | -4", spill, "AIO7");
     readText(ctx, cg2Spill, spillReader, "AIO7_mem_temp_allowed_in_cg2");
     const std::string o2 = golden(ctx, "computeHalf.opt2.asm");
-    expectReaderError(ctx, mutate(ctx, mutate(ctx, o2, "; @MEM_FUNC | computeHalf | 4", "; @MEM_FUNC | computeHalf | 8",
-                                              "AIO7"), "; @MEM_SYM | 1 | res | computeHalf | 4 | -4", spill, "AIO7"),
-                      kInv, "AIO7_mem_temp_not_defined_for_opt2");
+    const std::string opt2Spill = mutate(ctx, mutate(ctx, o2, "; @MEM_FUNC | computeHalf | 4",
+                                                     "; @MEM_FUNC | computeHalf | 8", "AIO7"),
+                                         "; @MEM_SYM | 1 | res | computeHalf | 4 | -4", spill, "AIO7");
+    readText(ctx, opt2Spill, spillReader, "AIO7_mem_temp_allowed_in_opt2");
+    expectReaderError(ctx, mutate(ctx, opt2Spill, "; @MEM_TEMP | %t0 | computeHalf | 4 | -8",
+                                  "; @MEM_TEMP | %t0 | computeHalf | 4 | -4", "AIO7"),
+                      kInv, "AIO7_opt2_mem_temp_still_fully_validated");
     expectReaderError(ctx, mutate(ctx, mutate(ctx, l, "; @MEM_FUNC | main | 0", "; @MEM_FUNC | main | 4", "AIO7"),
                                   "; @MEM_FUNC | main | 4", "; @MEM_FUNC | main | 4\n; @MEM_TEMP | %t0 | main | 4 | -4", "AIO7"),
                       kInv, "AIO7_mem_temp_not_defined_for_linked");

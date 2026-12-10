@@ -1,4 +1,4 @@
-// Phase 2 + Phase 3 + Phase 4 (Stages 4B and 4C) + Phase 5 + Phase 6 integration verifier.
+// Phase 2 + Phase 3 + Phase 4 (Stages 4B and 4C) + Phases 5, 6 and 7 integration verifier.
 // Option A pipeline: .ir -> Optimizer 1 -> .opt1.ir -> CodeGen 1 -> .cg1.asm -> CodeGen 2 -> .cg2.asm.
 //
 // Usage: test_integration <dir-with-icc-output>
@@ -30,6 +30,7 @@
 #include "ir_builder.h"
 #include "ir_reader.h"
 #include "optimizer1.h"
+#include "optimizer2.h"
 #include "ir_schema.h"
 #include "asm.h"
 #include "asm_reader.h"
@@ -185,6 +186,40 @@ AsmModule verifyCg1(const std::string& outDir, const std::string& stem, int tota
 // The .cg2.asm written by the CLI: AsmReader with the .ast node count, LF only, no
 // leftover .cg2.asm.tmp, identical to an independent CodeGen2 run on the CLI's
 // .cg1.asm, and every function's @MEM_FUNC equal to its prologue `sub esp, N`.
+// The .opt2.asm written by the CLI (Phase 7): AsmReader with the .ast node count, LF
+// only, no leftover .opt2.asm.tmp, identical to an independent Optimizer2 run on the
+// CLI's .cg2.asm, and with the .cg2.asm memory map (frames, symbols, temporaries)
+// carried over unchanged.
+AsmModule verifyOpt2(const std::string& outDir, const std::string& stem, int totalNodes, const AsmModule& cg2) {
+    const std::string asmPath = outDir + "/" + stem + ".opt2.asm";
+    asm_schema::Context c;
+    c.totalAstNodes = totalNodes;
+    AsmReader reader;
+    check(reader.read(asmPath, c), "AsmReader accepts " + asmPath + " (" + reader.getErrorMessage() + ")");
+    const AsmModule& m = reader.getModule();
+    checkEq(m.format, std::string("ICC_OPT2_ASM"), stem + ": .opt2.asm tag");
+    checkEq(m.source, stem + ".citu", stem + ": .opt2.asm @SOURCE");
+    std::string raw;
+    check(readFile(asmPath, raw) && raw.find('\r') == std::string::npos, stem + ": .opt2.asm uses LF line endings");
+    std::string leftover;
+    check(!readFile(asmPath + ".tmp", leftover), stem + ": no leftover .opt2.asm.tmp");
+    Optimizer2 optimizer;
+    const std::string ref = outDir + "/" + stem + ".ref.opt2.asm";
+    check(optimizer.optimize(outDir + "/" + stem + ".cg2.asm") && optimizer.writeAsm(ref),
+          stem + ": independent Optimizer 2 run (" + optimizer.getErrorMessage() + ")");
+    std::string refText;
+    check(readFile(ref, refText) && refText == raw, stem + ": CLI .opt2.asm equals independent Optimizer2 run");
+    std::remove(ref.c_str());
+    checkEq(m.memFuncs.size(), cg2.memFuncs.size(), stem + ": .opt2.asm keeps every @MEM_FUNC");
+    for (std::size_t i = 0; i < m.memFuncs.size() && i < cg2.memFuncs.size(); ++i) {
+        checkEq(m.memFuncs[i].stackFrameBytes, cg2.memFuncs[i].stackFrameBytes,
+                stem + ": frame of " + m.memFuncs[i].funcName + " unchanged by Optimizer 2");
+    }
+    checkEq(m.memSyms.size(), cg2.memSyms.size(), stem + ": .opt2.asm keeps every @MEM_SYM");
+    checkEq(m.memTemps.size(), cg2.memTemps.size(), stem + ": .opt2.asm copies every @MEM_TEMP");
+    return m;
+}
+
 AsmModule verifyCg2(const std::string& outDir, const std::string& stem, int totalNodes, const AsmModule& cg1) {
     const std::string asmPath = outDir + "/" + stem + ".cg2.asm";
     asm_schema::Context c;
@@ -361,12 +396,16 @@ void verifySample(const std::string& outDir, const Sample& s) {
     // 10. The .cg2.asm written by the CLI (Phase 5)
     const AsmModule cg2 = verifyCg2(outDir, s.stem, static_cast<int>(ast.size()), cg1);
 
+    // 11. The .opt2.asm written by the CLI (Phase 7)
+    const AsmModule opt2 = verifyOpt2(outDir, s.stem, static_cast<int>(ast.size()), cg2);
+
     std::cout << ((g_failures == before) ? "  OK: " : "  ERRORS: ")
               << lr.getTokens().size() << " tokens, " << ast.size() << " AST nodes, "
               << t.symbols.size() << " symbols, " << t.scopes.size() << " scopes, "
               << ir.size() << " IR instructions, " << opt1.size() << " optimized, " << cg1.records.size()
               << " .cg1.asm records, "
-              << cg2.records.size() << " .cg2.asm records, " << cg2.memTemps.size() << " retained temporaries\n";
+              << cg2.records.size() << " .cg2.asm records, " << cg2.memTemps.size() << " retained temporaries, "
+              << opt2.records.size() << " .opt2.asm records\n";
 }
 
 // Two-file program compiled by one icc invocation: multi_app imports multi_lib.sym
@@ -453,6 +492,13 @@ void verifyMultiFile(const std::string& outDir) {
     check(externKept, "multi_app.cg2.asm: extern manhattan kept");
     checkEq(libCg2.memTemps.size(), static_cast<std::size_t>(0), "multi_lib.cg2.asm: no retained temporary");
     checkEq(appCg2.memTemps.size(), static_cast<std::size_t>(1), "multi_app.cg2.asm: the first manhattan argument is retained");
+    verifyOpt2(outDir, "multi_lib", static_cast<int>(libAst.getAstNodes().size()), libCg2);
+    const AsmModule appOpt2 = verifyOpt2(outDir, "multi_app", static_cast<int>(ar.getAstNodes().size()), appCg2);
+    bool externInOpt2 = false;
+    for (const AsmRecord& r : appOpt2.records) {
+        externInOpt2 = externInOpt2 || (r.recKind == "DIR" && r.field1 == "EXTERN" && r.field2 == "manhattan");
+    }
+    check(externInOpt2, "multi_app.opt2.asm: extern manhattan kept");
     std::cout << ((g_failures == before) ? "  OK" : "  ERRORS") << "\n";
 }
 
@@ -503,6 +549,7 @@ int main(int argc, char** argv) {
     verifyGolden(outDir + "/audit_module.opt1.ir", "tests/golden/audit_module.opt1.ir");
     verifyGolden(outDir + "/computeHalf.cg1.asm", "tests/golden/computeHalf.cg1.asm");
     verifyGolden(outDir + "/computeHalf.cg2.asm", "tests/golden/computeHalf.cg2.asm");
+    verifyGolden(outDir + "/computeHalf.opt2.asm", "tests/golden/computeHalf.opt2.asm");
     verifyMultiFile(outDir);
 
     std::cout << "\n=== Summary: " << (g_checks - g_failures) << " checks passed, "

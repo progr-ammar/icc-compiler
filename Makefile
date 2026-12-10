@@ -1,9 +1,11 @@
-# ICC (ITU Compiler Collection) — Phases 2-6 build (front end, IR Builder, Optimizer 1, CodeGen 1 and 2)
+# ICC (ITU Compiler Collection) — Phases 2-7 build (front end, IR Builder, Optimizer 1, CodeGen 1 and 2,
+# Optimizer 2)
 #
 #   make              build bin/icc (the CLI)
 #   make tests        build all unit-test executables into build/
 #   make test         build and run all unit-test suites
-#   make integration  run bin/icc on the samples and verify the .lex/.ast/.sym/.ir/.opt1.ir/.cg1.asm/.cg2.asm it writes
+#   make integration  run bin/icc on the samples and verify every .lex/.ast/.sym/.ir/.opt1.ir/.cg1.asm/.cg2.asm/
+#                     .opt2.asm it writes
 #   make check        test + integration
 #   make clean        remove build/ and generated binaries
 #
@@ -35,6 +37,7 @@ OUTDIR  := $(BUILD)/integration
 #   Phase 4 Stage 4C: structured-assembly schema and .asm I/O, CodeGen 1 (.ir + .sym -> .cg1.asm)
 #   Phase 5: CodeGen 2 (.cg1.asm -> .cg2.asm)
 #   Phase 6: Optimizer 1 (.ir -> .opt1.ir; CodeGen 1 lowers .opt1.ir, Option A)
+#   Phase 7: Optimizer 2 (.cg2.asm -> .opt2.asm)
 LIB_SRCS := src/lexer.cpp src/lex_writer.cpp src/lex_reader.cpp \
             src/ast_schema.cpp src/parser.cpp src/ast_writer.cpp src/ast_reader.cpp \
             src/sym_schema.cpp src/sym_writer.cpp src/sym_reader.cpp \
@@ -42,14 +45,14 @@ LIB_SRCS := src/lexer.cpp src/lex_writer.cpp src/lex_reader.cpp \
             src/ir_schema.cpp src/ir_writer.cpp src/ir_reader.cpp \
             src/ir_builder.cpp \
             src/asm_schema.cpp src/asm_writer.cpp src/asm_reader.cpp src/codegen1.cpp \
-            src/codegen2.cpp src/optimizer1.cpp
+            src/codegen2.cpp src/optimizer1.cpp src/optimizer2.cpp
 LIB_OBJS := $(LIB_SRCS:src/%.cpp=$(OBJDIR)/%.o)
 MAIN_OBJ := $(OBJDIR)/main.o
 
 UNIT_TESTS := test_lexer test_lex_writer test_lex_reader test_parser \
               test_sym_writer test_sym_reader test_semantic \
               test_ir_writer test_ir_reader test_ir_builder \
-              test_asm_io test_codegen1 test_codegen2 test_optimizer1
+              test_asm_io test_codegen1 test_codegen2 test_optimizer1 test_optimizer2
 UNIT_BINS  := $(UNIT_TESTS:%=$(BUILD)/%$(EXE))
 INTEG_BIN  := $(BUILD)/test_integration$(EXE)
 
@@ -84,7 +87,8 @@ tests: $(UNIT_BINS) $(INTEG_BIN)
 # write scratch files under bin/, test_semantic under build/test_semantic/, the
 # IR I/O suites under build/test_ir/, test_ir_builder under build/test_ir_builder/,
 # test_asm_io under build/test_asm_io/, test_codegen1 under build/test_codegen1/ and
-# test_codegen2 under build/test_codegen2/ and test_optimizer1 under build/test_optimizer1/.
+# test_codegen2 under build/test_codegen2/, test_optimizer1 under build/test_optimizer1/ and
+# test_optimizer2 under build/test_optimizer2/.
 test: $(UNIT_BINS) | $(BINDIR)
 	@status=0; for t in $(UNIT_BINS); do echo ""; echo ">>> $$t"; ./$$t || status=1; done; \
 	echo ""; if [ $$status -eq 0 ]; then echo "ALL UNIT SUITES PASSED"; else echo "UNIT SUITE FAILURES"; fi; \
@@ -104,8 +108,8 @@ integration: $(ICC) $(INTEG_BIN)
 	@./$(ICC) -q -d $(NEGDIR) tests/fixtures/bad_syntax.citu; s=$$?; \
 	  if [ $$s -eq 1 ] && [ -f $(NEGDIR)/bad_syntax.lex ] && [ ! -f $(NEGDIR)/bad_syntax.ast ] && \
 	  [ ! -f $(NEGDIR)/bad_syntax.sym ] && [ ! -f $(NEGDIR)/bad_syntax.ir ] && [ ! -f $(NEGDIR)/bad_syntax.cg1.asm ] && \
-	  [ ! -f $(NEGDIR)/bad_syntax.cg2.asm ] && [ ! -f $(NEGDIR)/bad_syntax.opt1.ir ]; then \
-	  echo "  OK: syntax error -> exit 1, .lex kept, no .ast/.sym/.ir/.opt1.ir/.cg1.asm/.cg2.asm"; \
+	  [ ! -f $(NEGDIR)/bad_syntax.cg2.asm ] && [ ! -f $(NEGDIR)/bad_syntax.opt1.ir ] && [ ! -f $(NEGDIR)/bad_syntax.opt2.asm ]; then \
+	  echo "  OK: syntax error -> exit 1, .lex kept, no .ast/.sym/.ir/.opt1.ir/.cg1.asm/.cg2.asm/.opt2.asm"; \
 	  else echo "  FAIL: bad_syntax exit=$$s"; exit 1; fi
 	@./$(ICC) -q -d $(NEGDIR) tests/fixtures/bad_semantic.citu 2>$(NEGDIR)/sema1.err; s=$$?; \
 	  if [ $$s -eq 1 ] && grep -q "SEMANTIC_ERROR_UNDECLARED_IDENTIFIER in bad_semantic.citu at Line 3" $(NEGDIR)/sema1.err && \
@@ -113,12 +117,13 @@ integration: $(ICC) $(INTEG_BIN)
 	  [ ! -f $(NEGDIR)/bad_semantic.sym.tmp ] && [ ! -f $(NEGDIR)/bad_semantic.ir ] && [ ! -f $(NEGDIR)/bad_semantic.ir.tmp ] && \
 	  [ ! -f $(NEGDIR)/bad_semantic.cg1.asm ] && [ ! -f $(NEGDIR)/bad_semantic.cg1.asm.tmp ] && \
 	  [ ! -f $(NEGDIR)/bad_semantic.cg2.asm ] && [ ! -f $(NEGDIR)/bad_semantic.cg2.asm.tmp ] && \
-	  [ ! -f $(NEGDIR)/bad_semantic.opt1.ir ] && [ ! -f $(NEGDIR)/bad_semantic.opt1.ir.tmp ]; then \
-	  echo "  OK: semantic error -> exit 1, diagnostic printed, .lex/.ast kept, no .sym/.ir/.opt1.ir/.cg1.asm/.cg2.asm"; \
+	  [ ! -f $(NEGDIR)/bad_semantic.opt1.ir ] && [ ! -f $(NEGDIR)/bad_semantic.opt1.ir.tmp ] && \
+	  [ ! -f $(NEGDIR)/bad_semantic.opt2.asm ] && [ ! -f $(NEGDIR)/bad_semantic.opt2.asm.tmp ]; then \
+	  echo "  OK: semantic error -> exit 1, diagnostic printed, .lex/.ast kept, no later stage output"; \
 	  else echo "  FAIL: bad_semantic exit=$$s"; cat $(NEGDIR)/sema1.err; exit 1; fi
 	@printf "PRE-EXISTING SYM\n" > $(NEGDIR)/bad_semantic.sym; printf "PRE-EXISTING IR\n" > $(NEGDIR)/bad_semantic.ir; \
 	  printf "PRE-EXISTING ASM\n" > $(NEGDIR)/bad_semantic.cg1.asm; printf "PRE-EXISTING CG2\n" > $(NEGDIR)/bad_semantic.cg2.asm; \
-	  printf "PRE-EXISTING OPT1\n" > $(NEGDIR)/bad_semantic.opt1.ir; \
+	  printf "PRE-EXISTING OPT1\n" > $(NEGDIR)/bad_semantic.opt1.ir; printf "PRE-EXISTING OPT2\n" > $(NEGDIR)/bad_semantic.opt2.asm; \
 	  ./$(ICC) -q -d $(NEGDIR) tests/fixtures/bad_semantic.citu 2>$(NEGDIR)/sema2.err; s=$$?; \
 	  if [ $$s -eq 1 ] && [ "$$(cat $(NEGDIR)/bad_semantic.sym)" = "PRE-EXISTING SYM" ] && \
 	  [ "$$(cat $(NEGDIR)/bad_semantic.ir)" = "PRE-EXISTING IR" ] && grep -q "bad_semantic.sym' from an earlier run" $(NEGDIR)/sema2.err && \
@@ -128,13 +133,15 @@ integration: $(ICC) $(INTEG_BIN)
 	  [ "$$(cat $(NEGDIR)/bad_semantic.cg2.asm)" = "PRE-EXISTING CG2" ] && \
 	  grep -q "bad_semantic.cg2.asm' from an earlier run" $(NEGDIR)/sema2.err && [ ! -f $(NEGDIR)/bad_semantic.cg2.asm.tmp ] && \
 	  [ "$$(cat $(NEGDIR)/bad_semantic.opt1.ir)" = "PRE-EXISTING OPT1" ] && \
-	  grep -q "bad_semantic.opt1.ir' from an earlier run" $(NEGDIR)/sema2.err && [ ! -f $(NEGDIR)/bad_semantic.opt1.ir.tmp ]; then \
-	  echo "  OK: semantic error keeps a pre-existing .sym, .ir, .opt1.ir, .cg1.asm and .cg2.asm untouched and says so"; \
+	  grep -q "bad_semantic.opt1.ir' from an earlier run" $(NEGDIR)/sema2.err && [ ! -f $(NEGDIR)/bad_semantic.opt1.ir.tmp ] && \
+	  [ "$$(cat $(NEGDIR)/bad_semantic.opt2.asm)" = "PRE-EXISTING OPT2" ] && \
+	  grep -q "bad_semantic.opt2.asm' from an earlier run" $(NEGDIR)/sema2.err && [ ! -f $(NEGDIR)/bad_semantic.opt2.asm.tmp ]; then \
+	  echo "  OK: semantic error keeps every pre-existing later-stage file (.sym ... .opt2.asm) untouched and says so"; \
 	  else echo "  FAIL: pre-existing .sym exit=$$s"; exit 1; fi
 	@./$(ICC) -q -d $(NEGDIR) tests/fixtures/bad_semantic.citu tests/fixtures/multi_lib.citu 2>$(NEGDIR)/sema3.err; s=$$?; \
 	  if [ $$s -eq 1 ] && grep -q "was not compiled" $(NEGDIR)/sema3.err && [ ! -f $(NEGDIR)/multi_lib.sym ] && \
 	  [ ! -f $(NEGDIR)/multi_lib.ir ] && [ ! -f $(NEGDIR)/multi_lib.opt1.ir ] && [ ! -f $(NEGDIR)/multi_lib.cg1.asm ] && \
-	  [ ! -f $(NEGDIR)/multi_lib.cg2.asm ]; then \
+	  [ ! -f $(NEGDIR)/multi_lib.cg2.asm ] && [ ! -f $(NEGDIR)/multi_lib.opt2.asm ]; then \
 	  echo "  OK: a failed unit stops the later units of the same program"; \
 	  else echo "  FAIL: multi-file chain exit=$$s"; exit 1; fi
 	@./$(ICC) -q --stop-after parse -d $(STOPDIR) tests/fixtures/min_return.citu; s=$$?; \
@@ -161,8 +168,16 @@ integration: $(ICC) $(INTEG_BIN)
 	  echo "  OK: --stop-after cg1 -> .cg1.asm equal to the Section 5.6-F golden file, no .cg2.asm"; else echo "  FAIL: stop-after cg1 exit=$$s"; exit 1; fi
 	@./$(ICC) -q --stop-after cg2 -d $(STOPDIR) tests/fixtures/computeHalf.citu; s=$$?; \
 	  if [ $$s -eq 0 ] && cmp -s $(STOPDIR)/computeHalf.cg2.asm tests/golden/computeHalf.cg2.asm && \
-	  [ ! -f $(STOPDIR)/computeHalf.cg2.asm.tmp ]; then \
-	  echo "  OK: --stop-after cg2 -> .cg2.asm equal to the Section 5.6-F golden file"; else echo "  FAIL: stop-after cg2 exit=$$s"; exit 1; fi
+	  [ ! -f $(STOPDIR)/computeHalf.cg2.asm.tmp ] && [ ! -f $(STOPDIR)/computeHalf.opt2.asm ]; then \
+	  echo "  OK: --stop-after cg2 -> .cg2.asm equal to the Section 5.6-F golden file, no .opt2.asm"; else echo "  FAIL: stop-after cg2 exit=$$s"; exit 1; fi
+	@./$(ICC) -q --stop-after opt2 -d $(STOPDIR) tests/fixtures/computeHalf.citu; s=$$?; \
+	  if [ $$s -eq 0 ] && cmp -s $(STOPDIR)/computeHalf.opt2.asm tests/golden/computeHalf.opt2.asm && \
+	  [ ! -f $(STOPDIR)/computeHalf.opt2.asm.tmp ]; then \
+	  echo "  OK: --stop-after opt2 -> .opt2.asm equal to the Section 5.6-F golden file"; else echo "  FAIL: stop-after opt2 exit=$$s"; exit 1; fi
+	@printf "OLD OPT2\n" > $(STOPDIR)/min_return.opt2.asm; \
+	  ./$(ICC) -q -d $(STOPDIR) tests/fixtures/min_return.citu; s=$$?; \
+	  if [ $$s -eq 0 ] && [ "$$(head -c 25 $(STOPDIR)/min_return.opt2.asm)" = "; @FORMAT | ICC_OPT2_ASM " ]; then \
+	  echo "  OK: the default pipeline replaces an older .opt2.asm atomically"; else echo "  FAIL: .opt2.asm replace exit=$$s"; exit 1; fi
 	@printf "OLD CG2\n" > $(STOPDIR)/audit_module.cg2.asm; \
 	  ./$(ICC) -q -d $(STOPDIR) tests/fixtures/audit_module.citu; s=$$?; \
 	  if [ $$s -eq 0 ] && [ "$$(head -c 24 $(STOPDIR)/audit_module.cg2.asm)" = "; @FORMAT | ICC_CG2_ASM " ]; then \
@@ -181,9 +196,9 @@ integration: $(ICC) $(INTEG_BIN)
 	  if [ $$s -eq 2 ]; then echo "  OK: no input -> exit 2"; else echo "  FAIL: no-input exit=$$s"; exit 1; fi
 	@./$(ICC) -q examples/../README.md 2>/dev/null; s=$$?; \
 	  if [ $$s -eq 2 ]; then echo "  OK: non-.citu input refused -> exit 2"; else echo "  FAIL: non-citu exit=$$s"; exit 1; fi
-	@echo ""; echo ">>> Optional sanity check: nasm -f win32 on every .cg1.asm and .cg2.asm (assembly only, no linking)"
+	@echo ""; echo ">>> Optional sanity check: nasm -f win32 on every .cg1.asm, .cg2.asm and .opt2.asm (assembly only, no linking)"
 	@if command -v nasm >/dev/null 2>&1; then status=0; \
-	  for f in $(OUTDIR)/*.cg1.asm $(OUTDIR)/*.cg2.asm; do out=$$(nasm -f win32 "$$f" -o "$$f.obj" 2>&1); s=$$?; \
+	  for f in $(OUTDIR)/*.cg1.asm $(OUTDIR)/*.cg2.asm $(OUTDIR)/*.opt2.asm; do out=$$(nasm -f win32 "$$f" -o "$$f.obj" 2>&1); s=$$?; \
 	  if [ $$s -eq 0 ] && [ -z "$$out" ]; then echo "  OK: nasm -f win32 $$(basename $$f)"; \
 	  else echo "  FAIL: nasm -f win32 $$(basename $$f) exit=$$s $$out"; status=1; fi; done; exit $$status; \
 	  else echo "  SKIP: nasm not found on PATH"; fi

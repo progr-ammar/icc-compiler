@@ -8,6 +8,18 @@
 // reports any memory access below esp, any unknown instruction and any
 // unbalanced stack as an error. The stack is pre-filled with a 0xCD pattern, so a
 // read of a slot that was never written shows up as a wrong result.
+//
+// Modelled subset and limitations (Phase 7):
+//   * registers eax, ebx, ecx, edx, ebp, esp and ax / cx / dx / al / cl; operands
+//     are registers, immediates and "dword|word|byte [ebp +/- k]" memory;
+//   * EFLAGS are produced only by cmp. Every other instruction that changes flags on
+//     real hardware (add, sub, imul, xor, shl, shr, sar, div, idiv, call) marks them
+//     invalid, and a setcc / je that reads invalid flags is an error: the program may
+//     not depend on flags it did not set with cmp;
+//   * callee-saved ebx must be preserved by every call (checked at each return) and
+//     by the function under test; esi / edi are not modelled;
+//   * #DE is modelled for a zero divisor and a quotient overflow; instruction
+//     encoding, alignment and timing are not modelled.
 
 #include <cstdint>
 #include <exception>
@@ -25,6 +37,8 @@ struct Result {
     std::string error;
     uint32_t eax = 0;
     long steps = 0;
+    long memOps = 0;   // [ebp +/- k] operand reads and writes (push / pop not included)
+    long calls = 0;    // function invocations, including the one under test
 };
 
 class Machine {
@@ -53,7 +67,7 @@ public:
         static const char* const kOps[] = {"push", "pop", "mov", "movsx", "movzx", "add", "sub", "imul", "xor",
                                            "cdq", "cwd", "cwde", "idiv", "div", "cmp", "sete", "setne", "setl",
                                            "setge", "setle", "setg", "setb", "setae", "setbe", "seta", "je",
-                                           "jmp", "call", "ret"};
+                                           "jmp", "call", "ret", "shl", "shr", "sar"};
         for (const char* k : kOps) {
             if (op == k) {
                 return true;
@@ -75,6 +89,11 @@ public:
         eax_ = 0x11111111u;
         ecx_ = 0x22222222u;
         edx_ = 0x33333333u;
+        ebx_ = kCallerEbx;
+        flagsValid_ = false;
+        savedEbx_.clear();
+        memOps_ = 0;
+        res.calls = 1;
         for (std::size_t i = args.size(); i-- > 0;) {
             push(args[i]);
         }
@@ -113,13 +132,20 @@ public:
                     set(a, get(b));
                 } else if (op == "add") {
                     set(a, get(a) + get(b));
+                    flagsValid_ = false;
                 } else if (op == "sub") {
                     set(a, get(a) - get(b));
+                    flagsValid_ = false;
                 } else if (op == "imul") {
                     set(a, static_cast<uint32_t>(static_cast<int64_t>(static_cast<int32_t>(signExt(a, get(a)))) *
                                                  static_cast<int32_t>(signExt(b, get(b)))));
+                    flagsValid_ = false;
                 } else if (op == "xor") {
                     set(a, get(a) ^ get(b));
+                    flagsValid_ = false;
+                } else if (op == "shl" || op == "shr" || op == "sar") {
+                    shift(op, a, get(b) & 31u);
+                    flagsValid_ = false;
                 } else if (op == "cdq") {
                     edx_ = (eax_ & 0x80000000u) ? 0xFFFFFFFFu : 0u;
                 } else if (op == "cwd") {
@@ -128,11 +154,16 @@ public:
                     eax_ = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(eax_ & 0xFFFFu)));
                 } else if (op == "idiv" || op == "div") {
                     divide(op == "idiv", a);
+                    flagsValid_ = false;
                 } else if (op == "cmp") {
                     compare(get(a), get(b));
                 } else if (op.size() > 3 && op.compare(0, 3, "set") == 0) {
+                    requireFlags(r.nasmText);
                     set(a, condition(op.substr(3)) ? 1u : 0u);
                 } else if (op == "je" || op == "jmp") {
+                    if (op == "je") {
+                        requireFlags(r.nasmText);
+                    }
                     if (op == "jmp" || zf_) {
                         const auto t = branch_.find(std::make_pair(module, a));
                         if (t == branch_.end()) {
@@ -146,17 +177,29 @@ public:
                         throw "call to unresolved symbol " + a;
                     }
                     push(kReturnBase + static_cast<uint32_t>(pc));
+                    savedEbx_.push_back(ebx_);
+                    ++res.calls;
+                    flagsValid_ = false;
                     pc = t->second;
                 } else if (op == "ret") {
                     const uint32_t ra = pop();
+                    flagsValid_ = false;
                     if (ra == kSentinel) {
                         if (esp_ != kStackTop - 4 * static_cast<uint32_t>(args.size())) {
                             throw std::string("unbalanced stack on return");
                         }
+                        if (ebx_ != kCallerEbx) {
+                            throw std::string("callee-saved ebx not preserved by " + func);
+                        }
                         res.ok = true;
                         res.eax = eax_;
+                        res.memOps = memOps_;
                         return res;
                     }
+                    if (savedEbx_.empty() || savedEbx_.back() != ebx_) {
+                        throw std::string("callee-saved ebx not preserved across a call");
+                    }
+                    savedEbx_.pop_back();
                     pc = ra - kReturnBase;
                 } else {
                     throw "unsupported instruction '" + r.nasmText + "'";
@@ -179,13 +222,38 @@ private:
     static constexpr uint32_t kStackTop = 0xFF00;
     static constexpr uint32_t kSentinel = 0xEEEEEEEEu;
     static constexpr uint32_t kReturnBase = 0x70000000u;
+    static constexpr uint32_t kCallerEbx = 0x44444444u;
 
     std::vector<Step> code_;
     std::map<std::string, std::size_t> entry_;
     std::map<std::pair<int, std::string>, std::size_t> branch_;
     std::vector<uint8_t> mem_;
-    uint32_t eax_ = 0, ecx_ = 0, edx_ = 0, ebp_ = 0, esp_ = 0;
+    uint32_t eax_ = 0, ebx_ = 0, ecx_ = 0, edx_ = 0, ebp_ = 0, esp_ = 0;
     bool zf_ = false, sf_ = false, cf_ = false, of_ = false;
+    bool flagsValid_ = false;
+    mutable long memOps_ = 0;
+    std::vector<uint32_t> savedEbx_;   // ebx at every active call, checked at its return
+
+    void requireFlags(const std::string& text) const {
+        if (!flagsValid_) {
+            throw "'" + text + "' reads EFLAGS that no cmp produced (invalidated)";
+        }
+    }
+
+    void shift(const std::string& op, const std::string& dst, uint32_t count) {
+        const int w = width(dst);
+        uint32_t v = get(dst);
+        if (op == "shl") {
+            v = v << count;
+        } else if (op == "shr") {
+            v = v >> count;
+        } else if (w == 16) {
+            v = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(v)) >> count);
+        } else {
+            v = static_cast<uint32_t>(static_cast<int32_t>(v) >> count);
+        }
+        set(dst, w == 16 ? (v & 0xFFFFu) : v);
+    }
 
     static int width(const std::string& op) {
         if (op.compare(0, 6, "dword ") == 0) return 32;
@@ -240,6 +308,7 @@ private:
 
     uint32_t get(const std::string& op) const {
         if (op == "eax") return eax_;
+        if (op == "ebx") return ebx_;
         if (op == "ecx") return ecx_;
         if (op == "edx") return edx_;
         if (op == "ebp") return ebp_;
@@ -250,6 +319,7 @@ private:
         if (op == "al") return eax_ & 0xFFu;
         if (op == "cl") return ecx_ & 0xFFu;
         if (op.find('[') != std::string::npos) {
+            ++memOps_;
             return load(address(op), width(op) / 8);
         }
         return static_cast<uint32_t>(std::stoll(op));
@@ -257,6 +327,7 @@ private:
 
     void set(const std::string& op, uint32_t v) {
         if (op == "eax") eax_ = v;
+        else if (op == "ebx") ebx_ = v;
         else if (op == "ecx") ecx_ = v;
         else if (op == "edx") edx_ = v;
         else if (op == "ebp") ebp_ = v;
@@ -265,7 +336,10 @@ private:
         else if (op == "cx") ecx_ = (ecx_ & 0xFFFF0000u) | (v & 0xFFFFu);
         else if (op == "dx") edx_ = (edx_ & 0xFFFF0000u) | (v & 0xFFFFu);
         else if (op == "al") eax_ = (eax_ & 0xFFFFFF00u) | (v & 0xFFu);
-        else if (op.find('[') != std::string::npos) storeMem(address(op), width(op) / 8, v);
+        else if (op.find('[') != std::string::npos) {
+            ++memOps_;
+            storeMem(address(op), width(op) / 8, v);
+        }
         else throw "cannot write operand '" + op + "'";
     }
 
@@ -282,6 +356,7 @@ private:
 
     void compare(uint32_t a, uint32_t b) {
         const uint32_t r = a - b;
+        flagsValid_ = true;
         zf_ = (r == 0);
         sf_ = (r >> 31) != 0;
         cf_ = a < b;

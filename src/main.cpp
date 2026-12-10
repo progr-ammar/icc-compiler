@@ -1,5 +1,5 @@
-// icc — ITU Compiler Collection command-line driver (Phases 2-6: front end, IR Builder, Optimizer 1,
-// CodeGen 1 and 2).
+// icc — ITU Compiler Collection command-line driver (Phases 2-7: front end, IR Builder, Optimizer 1,
+// CodeGen 1 and 2, Optimizer 2).
 //
 // Implements the file-decoupled front end of Specification v1.4, Section 1.1:
 //
@@ -11,6 +11,7 @@
 //   <prog>.ir + <prog>.sym  --IrReader / SymReader--> Optimizer1 --IrWriter--> <prog>.opt1.ir
 //   <prog>.opt1.ir + <prog>.sym --IrReader / SymReader--> CodeGen1 --AsmWriter--> <prog>.cg1.asm
 //   <prog>.cg1.asm          --AsmReader-->             CodeGen2 --AsmWriter--> <prog>.cg2.asm
+//   <prog>.cg2.asm          --AsmReader-->             Optimizer2 --AsmWriter--> <prog>.opt2.asm
 //
 // No stage receives another stage's in-memory data: each one is handed only file
 // paths and reconstructs its input with the matching Reader.
@@ -29,6 +30,7 @@
 #include "codegen2.h"
 #include "ir_builder.h"
 #include "optimizer1.h"
+#include "optimizer2.h"
 #include "lex_writer.h"
 #include "lexer.h"
 #include "parser.h"
@@ -37,8 +39,8 @@
 namespace {
 
 const char* const kVersion =
-    "icc 0.7.0 (Phases 2-6: Lexer, LL(1) Parser, AST, Semantic Analyzer, IR Builder, Optimizer 1, CodeGen 1, "
-    "CodeGen 2; Citu spec v1.4)";
+    "icc 0.8.0 (Phases 2-7: Lexer, LL(1) Parser, AST, Semantic Analyzer, IR Builder, Optimizer 1, CodeGen 1, "
+    "CodeGen 2, Optimizer 2; Citu spec v1.4)";
 
 enum ExitCode {
     kExitOk = 0,
@@ -47,12 +49,12 @@ enum ExitCode {
     kExitIo = 3             // cannot read source / write intermediate file
 };
 
-enum class StopAfter { Lex, Parse, Sema, Ir, Opt1, Cg1, Cg2 };
+enum class StopAfter { Lex, Parse, Sema, Ir, Opt1, Cg1, Cg2, Opt2 };
 
 struct Options {
     std::vector<std::string> inputs;
     std::string outDir;              // empty => alongside each source file
-    StopAfter stopAfter = StopAfter::Cg2;
+    StopAfter stopAfter = StopAfter::Opt2;
     bool quiet = false;
 };
 
@@ -67,22 +69,23 @@ void printUsage(std::ostream& os) {
           "  <file>.ir + <file>.sym  -> <file>.opt1.ir (IrReader + SymReader + Optimizer 1 + IrWriter)\n"
           "  <file>.opt1.ir + <file>.sym -> <file>.cg1.asm (IrReader + SymReader + CodeGen 1 + AsmWriter)\n"
           "  <file>.cg1.asm          -> <file>.cg2.asm (AsmReader + CodeGen 2 + AsmWriter)\n"
+          "  <file>.cg2.asm          -> <file>.opt2.asm (AsmReader + Optimizer 2 + AsmWriter)\n"
           "Files on one command line form one program: each file imports Sections 1-2\n"
           "of the .sym files of the files before it, so providers must come first.\n"
           "If a file fails semantic analysis, IR building or code generation, the files after it are\n"
           "not compiled.\n"
           "\n"
           "Options:\n"
-          "  -d, --out-dir <dir>     Write .lex/.ast/.sym/.ir/.opt1.ir/.cg1.asm/.cg2.asm into <dir> (must exist).\n"
+          "  -d, --out-dir <dir>     Write .lex/.ast/.sym/.ir/.opt1.ir/.cg1.asm/.cg2.asm/.opt2.asm into <dir>\n"
+          "                          (must exist).\n"
           "                          Default: the directory of each source file.\n"
-          "  --stop-after <stage>    'lex', 'parse', 'sema', 'ir', 'opt1', 'cg1', or 'cg2' (default).\n"
+          "  --stop-after <stage>    'lex', 'parse', 'sema', 'ir', 'opt1', 'cg1', 'cg2', or 'opt2' (default).\n"
           "  -q, --quiet             Print diagnostics only.\n"
           "  -h, --help              Show this help.\n"
           "  --version               Show version information.\n"
           "\n"
           "Exit status: 0 success, 1 lexical/syntax/semantic/format error, 2 usage error,\n"
-          "3 I/O error. Optimizer 2 (.opt2.asm), linking and '-o app.exe' are not part of\n"
-          "this build.\n";
+          "3 I/O error. Linking (.linked.asm, .obj) and '-o app.exe' are not part of this build.\n";
 }
 
 bool endsWith(const std::string& s, const std::string& suffix) {
@@ -141,6 +144,7 @@ struct UnitPaths {
     std::string opt1;
     std::string cg1;
     std::string cg2;
+    std::string opt2;
 };
 
 UnitPaths unitPathsFor(const std::string& sourcePath, const Options& opts) {
@@ -157,6 +161,7 @@ UnitPaths unitPathsFor(const std::string& sourcePath, const Options& opts) {
     p.opt1 = joinDir(outDir, stem + ".opt1.ir");
     p.cg1 = joinDir(outDir, stem + ".cg1.asm");
     p.cg2 = joinDir(outDir, stem + ".cg2.asm");
+    p.opt2 = joinDir(outDir, stem + ".opt2.asm");
     return p;
 }
 
@@ -189,7 +194,8 @@ int parseArguments(int argc, char** argv, Options& opts, bool& exitEarly) {
         }
         if (arg == "--stop-after") {
             if (i + 1 >= argc) {
-                std::cerr << "icc: error: --stop-after requires 'lex', 'parse', 'sema', 'ir', 'opt1', 'cg1' or 'cg2'\n";
+                std::cerr << "icc: error: --stop-after requires 'lex', 'parse', 'sema', 'ir', 'opt1', 'cg1', 'cg2' or "
+                             "'opt2'\n";
                 return kExitUsage;
             }
             const std::string stage = argv[++i];
@@ -207,9 +213,11 @@ int parseArguments(int argc, char** argv, Options& opts, bool& exitEarly) {
                 opts.stopAfter = StopAfter::Cg1;
             } else if (stage == "cg2") {
                 opts.stopAfter = StopAfter::Cg2;
+            } else if (stage == "opt2") {
+                opts.stopAfter = StopAfter::Opt2;
             } else {
                 std::cerr << "icc: error: unknown stage '" << stage
-                          << "' (expected 'lex', 'parse', 'sema', 'ir', 'opt1', 'cg1' or 'cg2')\n";
+                          << "' (expected 'lex', 'parse', 'sema', 'ir', 'opt1', 'cg1', 'cg2' or 'opt2')\n";
                 return kExitUsage;
             }
             continue;
@@ -452,6 +460,35 @@ int runCodeGen2(const UnitPaths& p, std::size_t& recordCount) {
     return kExitOk;
 }
 
+// Phase 7: .cg2.asm -> .opt2.asm (Optimizer 2, Section 5.6-E). Same safe-write
+// convention: '<stem>.opt2.asm.tmp' is renamed over '<stem>.opt2.asm' only after
+// AsmWriter succeeds; a failure never deletes an older .opt2.asm.
+int runOptimizer2(const UnitPaths& p, std::size_t& recordCount) {
+    Optimizer2 optimizer;
+    if (!optimizer.optimize(p.cg2)) {
+        std::cerr << optimizer.getErrorMessage() << "\n";
+        noteKeptStale(p.opt2, p);
+        return optimizer.getErrorCode().empty() ? kExitIo : kExitCompileError;
+    }
+
+    const std::string tmp = p.opt2 + ".tmp";
+    std::remove(tmp.c_str());
+    if (!optimizer.writeAsm(tmp)) {
+        std::remove(tmp.c_str());
+        std::cerr << "icc: error: " << optimizer.getErrorMessage() << "\n";
+        noteKeptStale(p.opt2, p);
+        return optimizer.getErrorCode().empty() ? kExitIo : kExitCompileError;
+    }
+    std::remove(p.opt2.c_str());
+    if (std::rename(tmp.c_str(), p.opt2.c_str()) != 0) {
+        std::remove(tmp.c_str());
+        std::cerr << "icc: error: cannot move '" << tmp << "' to '" << p.opt2 << "'\n";
+        return kExitIo;
+    }
+    recordCount = optimizer.getModule().records.size();
+    return kExitOk;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -483,11 +520,13 @@ int main(int argc, char** argv) {
         std::size_t optInstrs = 0;
         std::size_t records = 0;
         std::size_t records2 = 0;
+        std::size_t records3 = 0;
         const bool runSema = opts.stopAfter >= StopAfter::Sema;
         const bool runIr = opts.stopAfter >= StopAfter::Ir;
         const bool runOpt1 = opts.stopAfter >= StopAfter::Opt1;
         const bool runCg1 = opts.stopAfter >= StopAfter::Cg1;
         const bool runCg2 = opts.stopAfter >= StopAfter::Cg2;
+        const bool runOpt2 = opts.stopAfter >= StopAfter::Opt2;
         // Each stage runs only if every earlier stage succeeded; a stage that is not
         // reached says so when an older output file of it is left in place.
         if (status == kExitOk && runSema) {
@@ -514,6 +553,11 @@ int main(int argc, char** argv) {
             status = runCodeGen2(p, records2);
         } else if (status != kExitOk && runCg2) {
             noteKeptStale(p.cg2, p);
+        }
+        if (status == kExitOk && runOpt2) {
+            status = runOptimizer2(p, records3);
+        } else if (status != kExitOk && runOpt2) {
+            noteKeptStale(p.opt2, p);
         }
 
         if (status != kExitOk) {
@@ -548,6 +592,9 @@ int main(int argc, char** argv) {
             }
             if (runCg2) {
                 std::cout << "; " << records2 << " asm records -> " << p.cg2;
+            }
+            if (runOpt2) {
+                std::cout << "; " << records3 << " asm records -> " << p.opt2;
             }
             std::cout << "\n";
         }
