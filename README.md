@@ -7,7 +7,7 @@ The authoritative design document is the Phase 1 specification
 Every compiler phase talks to the next one **only through an intermediate file on
 disk** (Reader → Engine → Writer, spec §1.1). No phase hands C++ objects to another.
 
-## Current status: Phases 2 to 7 complete
+## Current status: all eight phases complete
 
 | Phase | Component | Status |
 | :--- | :--- | :--- |
@@ -22,8 +22,9 @@ disk** (Reader → Engine → Writer, spec §1.1). No phase hands C++ objects to
 | 5 | CodeGen 2 → `.cg2.asm` (`.cg1.asm` only) | Implemented and tested |
 | 6 | Optimizer 1 → `.opt1.ir` (target-neutral, `.ir` + `.sym`) | Implemented and tested |
 | 7 | Optimizer 2 → `.opt2.asm` (x86 peephole optimizer, `.cg2.asm` only) | Implemented and tested |
-| 2–7 | `icc` CLI driver (`.citu → .lex → .ast → .sym → .ir → .opt1.ir → .cg1.asm → .cg2.asm → .opt2.asm`) | Implemented and tested |
-| 8 | Linker (`.linked.asm`), `.obj`, PE32 `.exe` | **Not implemented yet** |
+| 8 | Linker → `.linked.asm` (every `.opt2.asm` + `.sym`) | Implemented and tested |
+| 8 | `nasm -f win32` → `.obj`, `gcc -m32 -nostdlib … -lkernel32` → PE32 `.exe` (Decision C2: external tools) | Implemented and tested |
+| 2–8 | `icc` CLI driver (`.citu → .lex → .ast → .sym → .ir → .opt1.ir → .cg1.asm → .cg2.asm → .opt2.asm → .linked.asm → .obj → .exe`) | Implemented and tested |
 
 Decision C1 is locked to **Option A**: the IR is target-neutral, Optimizer 1 works on
 `.ir` → `.opt1.ir`, and CodeGen 1 lowers the optimized `.opt1.ir`.
@@ -69,6 +70,12 @@ What is implemented, per the v1.4 specification:
   - `mov reg, 0` becomes `xor reg, reg` where the flags are dead.
   - Conservative loop-counter promotion: one 32-bit local per function that is used inside a loop and only accessed as `dword [ebp - k]` by `mov` moves into `ebx`. `push ebx` goes right after `sub esp, N` and `pop ebx` right before every `mov esp, ebp`; the stack slot and memory map stay as they were.
   - Frames and memory-map lines are copied unchanged, including `@MEM_TEMP`.
+- **Linker (§5.7-B and its Phase 8 resolutions):** reads every module's `.opt2.asm` (**AsmReader**) and `.sym` (**SymReader**), in command-line order, and performs no optimization.
+  - **Cross-file checks** from the `.sym` files: `LINKER_ERROR_MISSING_MAIN` (no `fn int32 main ( )`), `_MULTIPLE_MAIN`, `_DUPLICATE_DEFINITION` (a function or struct defined twice), `_UNRESOLVED_EXTERNAL` (an import nobody defines) and `_SIGNATURE_MISMATCH` (an import whose return/parameter types or struct fields differ from the definition).
+  - **Header:** `section .text`, `extern _ExitProcess@4`, `global _start`, then one `global` per function in module order. Module `section`/`global` lines and `extern`s that another module resolves are dropped.
+  - **Code:** each module's records unchanged, except that its branch labels and jump targets get the prefix `M<m>_` (so two modules' `L_ENDIF_1` cannot collide) and `main`'s comments say `main entry point` / `return to _start`.
+  - **Memory map:** structs de-duplicated, `@MEM_FUNC` concatenated, `@MEM_SYM` renumbered from 0, `@MEM_TEMP` copied unchanged. `@SOURCE` lists the modules, comma-separated.
+  - **`_start`:** `call main`, `push eax`, `call _ExitProcess@4`, so `main`'s return value becomes the process exit code.
 - **File formats:** `.lex` (§5.2), `.ast` (§5.3), `.sym` (§5.4), `.ir`/`.opt1.ir` (§5.5) and the structured assembly format (§5.6-B), with full Reader validation.
   - AsmReader implements the complete §5.6-C protocol for every assembly tag (`ICC_CG1_ASM`, `ICC_CG2_ASM`, `ICC_OPT1_ASM`, `ICC_OPT2_ASM`, `ICC_LINKED_ASM`), so later phases can reuse it.
 
@@ -76,7 +83,7 @@ What is implemented, per the v1.4 specification:
 
 - `g++` with C++17 support (tested with MinGW-w64 `g++ 8.1.0`, i686).
 - GNU make: `make` from Git Bash/MSYS, or `mingw32-make` with a POSIX `sh` on `PATH`.
-- Optional: `nasm` on `PATH`. `make integration` then also checks that every generated `.cg1.asm`, `.cg2.asm` and `.opt2.asm` assembles with `nasm -f win32`. Nothing is linked.
+- For `icc -o app.exe` only: `nasm` (tested with 2.16.03) and a 32-bit-capable `gcc` (MinGW-w64 i686) on `PATH`. Everything up to `.linked.asm` (`--stop-after link`) and every test suite work without them; `make integration` then prints `SKIP` for the native checks.
 
 ## Build
 
@@ -94,7 +101,7 @@ g++ -std=c++17 -Wall -Wextra -pedantic -Iinclude \
     src/sym_schema.cpp src/sym_writer.cpp src/sym_reader.cpp src/semantic_analyzer.cpp \
     src/ir_schema.cpp src/ir_writer.cpp src/ir_reader.cpp src/ir_builder.cpp \
     src/asm_schema.cpp src/asm_writer.cpp src/asm_reader.cpp src/codegen1.cpp src/codegen2.cpp \
-    src/optimizer1.cpp src/optimizer2.cpp \
+    src/optimizer1.cpp src/optimizer2.cpp src/linker.cpp \
     src/main.cpp -o bin/icc
 ```
 
@@ -107,7 +114,9 @@ icc [options] <file.citu> [<file.citu> ...]
 
   -d, --out-dir <dir>     write .lex/.ast/.sym/.ir/.opt1.ir/.cg1.asm/.cg2.asm/.opt2.asm into <dir> (must exist);
                           default: next to each source
-  --stop-after <stage>    'lex', 'parse', 'sema', 'ir', 'opt1', 'cg1', 'cg2', or 'opt2' (default)
+  --stop-after <stage>    'lex', 'parse', 'sema', 'ir', 'opt1', 'cg1', 'cg2', 'opt2' (default without -o)
+                          or 'link' (also write <out>.linked.asm, no external tools)
+  -o <out>[.exe]          link the program and build <out>.linked.asm, <out>.obj and <out>.exe
   -q, --quiet             print diagnostics only
   -h, --help / --version
 ```
@@ -139,6 +148,28 @@ Pipeline for each input:
 7. **CodeGen2** reads `<stem>.cg1.asm` (**AsmReader**), and **AsmWriter** writes `<stem>.cg2.asm`.
 8. **Optimizer2** reads `<stem>.cg2.asm` (**AsmReader**), and **AsmWriter** writes `<stem>.opt2.asm`.
 
+Then, once for the whole program (only with `-o` or `--stop-after link`, and only if every file compiled):
+
+9. The **Linker** reads every `<stem>.opt2.asm` (**AsmReader**) and `<stem>.sym` (**SymReader**), and **AsmWriter** writes `<out>.linked.asm`.
+10. With `-o`: `nasm -f win32 <out>.linked.asm -o <out>.obj`, then `gcc -m32 -nostdlib -Wl,-e,_start <out>.obj -lkernel32 -o <out>.exe`.
+
+**Output name `<out>`.**
+- `-o <path>`: `<path>` with a trailing `.exe` removed. A bare name (no directory part) is placed in the `-d` directory; a path with a directory is used as given.
+- `--stop-after link` without `-o`: the first input's stem, in its output directory.
+- `-o` together with a `--stop-after` other than `link` is a usage error (exit 2). Without `-o` and `--stop-after link`, `icc` stops after `.opt2.asm` as before.
+
+```sh
+mkdir -p out
+./bin/icc -d out tests/fixtures/multi_lib.citu tests/fixtures/multi_app.citu -o "out/my app.exe"
+# ... per-file lines ...
+# linked 2 module(s): 37 asm records -> out/my app.linked.asm
+# built out/my app.obj and out/my app.exe
+"out/my app.exe"; echo $?    # 7
+./bin/icc -d out --stop-after link tests/fixtures/min_return.citu   # out/min_return.linked.asm only
+```
+
+Paths with spaces are quoted for `cmd.exe`; `-o` paths containing `"` or `%` are refused.
+
 **Multi-file programs.** The files on one command line form one program, compiled in order, and each file imports the structs and functions of the files before it. Providers must therefore come before consumers:
 
 ```sh
@@ -148,7 +179,7 @@ Pipeline for each input:
 - An imported struct or function appears in the importing `.sym` with `IS_EXTERNAL = 1` and its original `SOURCE_FILE`.
 - In the importing `.cg1.asm`, an imported function that is called is declared `extern`, and an imported struct has its `; @MEM_STRUCT` layout.
 - An earlier file's `main` is never imported.
-- Each file produces its own `.ir`, `.opt1.ir`, `.cg1.asm`, `.cg2.asm` and `.opt2.asm`. Merging modules belongs to Phase 8.
+- Each file produces its own `.ir`, `.opt1.ir`, `.cg1.asm`, `.cg2.asm` and `.opt2.asm`; the Linker merges them into one `.linked.asm`.
 - If one file fails, the files after it are not compiled.
 
 Independent programs need one `icc` invocation each.
@@ -157,17 +188,28 @@ Independent programs need one `icc` invocation each.
 - Stale `<stem>.lex`/`<stem>.ast` from a previous run are removed before a file is compiled.
 - `<stem>.sym`, `<stem>.ir`, `<stem>.opt1.ir`, `<stem>.cg1.asm`, `<stem>.cg2.asm` and `<stem>.opt2.asm` are written to `<name>.tmp` and renamed into place only after a successful write. A failed stage therefore never leaves a new or partial output file.
 - A pre-existing `.sym`, `.ir`, `.opt1.ir`, `.cg1.asm`, `.cg2.asm` or `.opt2.asm` from an earlier run is never deleted. It is left untouched, and `icc` prints a note that it does not correspond to the current source.
+- The same holds for `<out>.linked.asm`, `<out>.obj` and `<out>.exe`: they are produced under temporary names (`<out>.linked.asm.tmp`, `<out>.tmp.obj`, `<out>.tmp.exe`) and renamed only after the writer or tool succeeded. If any file fails to compile, the program is not linked; on a `LINKER_ERROR` or a tool failure, earlier outputs stay untouched and `icc` prints a note.
 
-Exit status: `0` success, `1` lexical/syntax/semantic/format error, `2` usage error, `3` I/O error.
+Exit status: `0` success, `1` lexical/syntax/semantic/linker/format error, `2` usage error, `3` I/O error or `nasm`/`gcc` missing or failing.
 Diagnostics use the specification's codes, for example:
 
 ```text
 SEMANTIC_ERROR_UNDECLARED_IDENTIFIER in bad_semantic.citu at Line 3: undeclared identifier 'count'
 SYNTAX_ERROR in bad_syntax.citu at Line 4, Col 5: Unexpected 'int32' (int32) while parsing T'; expected one of: ...
 LEXICAL_ERROR_FORBIDDEN_CONSTRUCT in bad_lexical.citu at Line 1, Col 1: Forbidden construct 'class' is not allowed in Citu
+LINKER_ERROR_MULTIPLE_MAIN in min_return.citu,prog1_geometry.citu: function main is defined in both min_return.citu and prog1_geometry.citu
+icc: error: 'nasm' was not found on PATH; it is needed to build 'out/app.exe' (out/app.linked.asm was written)
 ```
 
-`-o app.exe` (linking an executable) belongs to Phase 8 and is rejected by this build.
+**Native results** (`icc -o`, run on Windows; the exit code is `main`'s return value):
+
+| Program | Exit code |
+| :--- | ---: |
+| `tests/fixtures/min_return.citu` | 0 |
+| `examples/prog1_geometry.citu` | 100 |
+| `examples/prog2_payroll.citu` | 0 |
+| `examples/prog3_grades.citu` | 143 |
+| `tests/fixtures/multi_lib.citu` + `multi_app.citu` | 7 |
 
 ## Tests
 
@@ -179,7 +221,7 @@ make check         # both
 
 Run from the repository root. The suites read `examples/` and `tests/`. Scratch files go to these locations:
 - the Phase 2 and Stage 3A suites: `bin/`;
-- every later suite: its own directory under `build/` (`build/test_semantic/`, `build/test_ir/`, `build/test_ir_builder/`, `build/test_asm_io/`, `build/test_codegen1/`, `build/test_codegen2/`, `build/test_optimizer1/`, `build/test_optimizer2/`).
+- every later suite: its own directory under `build/` (`build/test_semantic/`, `build/test_ir/`, `build/test_ir_builder/`, `build/test_asm_io/`, `build/test_codegen1/`, `build/test_codegen2/`, `build/test_optimizer1/`, `build/test_optimizer2/`, `build/test_linker/`).
 
 | Suite | Covers |
 | :--- | :--- |
@@ -198,27 +240,29 @@ Run from the repository root. The suites read `examples/` and `tests/`. Scratch 
 | `tests/test_codegen2.cpp` | golden `computeHalf.cg2.asm` byte-for-byte, `eax` and `ecx` eliminations, retained and compacted temporaries (nested expressions, call arguments, values live across calls and divisions, multi-use and label-separated slots), 16-bit and unsigned arithmetic, control flow, all eight programs, `@MEM_FUNC` equal to the prologue, failures and reuse. Every `.cg2.asm` is executed next to its `.cg1.asm` by an x86 interpreter (`tests/asm_emulator.h`) and must return the same value, never access memory below `esp`, and keep the stack balanced. |
 | `tests/test_optimizer1.cpp` | golden `audit_module.opt1.ir` byte-for-byte; `prog3_grades`' dead store; propagation and folding; `int16`/`uint16`/`int32`/`uint32`/`char` width, sign and overflow; division never folded (a zero divisor still faults); the identities; constant branches and unreachable code; path-dependent values and loops left alone; calls, their order and live stores preserved; all eight programs; temporary-number gaps; determinism; idempotency; failures and reuse. Each module runs through both `.ir` and `.opt1.ir` → CodeGen 1 → CodeGen 2 in the x86 interpreter, results are compared with each other and with values computed in C++, and deliberately corrupted IR is shown to be caught. |
 | `tests/test_optimizer2.cpp` | three kinds of evidence, kept apart. **Golden/structural:** `computeHalf.opt2.asm` byte-for-byte, AsmReader validation, unchanged frames and memory map, determinism, idempotency, failures and reuse. **Emulator differential:** each `.cg2.asm` against its `.opt2.asm` for every rule and all eight programs; a promoted function may run at most `push`/`pop ebx` more per call and never makes more stack-memory accesses. **Independent:** values computed in C++, negative cases (live `ecx`/`edx`/flags, k = 0 or out of range, signed division, 16-bit counters) and broken optimizations the harness must catch (wrong shift count, `sar` for `idiv`, `xor` while flags are live, missing `pop ebx`). |
-| `tests/test_integration.cpp` | re-reads the CLI's real `.lex`/`.ast`/`.sym`/`.ir`/`.opt1.ir`/`.cg1.asm`/`.cg2.asm`/`.opt2.asm` output, checks §2 counts and `NODE_TYPES == @TOTAL_NODES`, compares byte-for-byte with the spec golden files in `tests/golden/`, checks the two-file program, and cross-checks against independent runs |
+| `tests/test_linker.cpp` | golden `min_return.linked.asm` byte-for-byte; the two-file program (header order, dropped `extern`, de-duplicated struct, renumbered `@MEM_SYM`, copied `@MEM_TEMP`); two separately compiled modules that both define `L_ENDIF_1`/`L_WHILE_2`; every program executed from `_start` with its exit code and compared with the unlinked `main`; all five `LINKER_ERROR_*` codes plus Reader failures, with no output left behind; determinism, instance reuse, and a broken `_start` the harness must catch. Needs no external tool. |
+| `tests/test_integration.cpp` | re-reads the CLI's real `.lex`/`.ast`/`.sym`/`.ir`/`.opt1.ir`/`.cg1.asm`/`.cg2.asm`/`.opt2.asm`/`.linked.asm` output, checks §2 counts and `NODE_TYPES == @TOTAL_NODES`, compares byte-for-byte with the spec golden files in `tests/golden/`, checks the two-file program, runs every linked program from `_start`, and cross-checks against independent runs |
 
 The `integration` target also checks the CLI on failing inputs:
 - lexical, syntax and semantic errors;
 - that a pre-existing `.sym`, `.ir`, `.opt1.ir`, `.cg1.asm`, `.cg2.asm` and `.opt2.asm` are preserved;
 - that a failure stops the later files of a multi-file program;
 - every `--stop-after` stage;
-- usage errors.
+- usage errors;
+- linking: `-o` into a directory with a space, a bare `-o` name, `LINKER_ERROR_MULTIPLE_MAIN`/`_MISSING_MAIN` with exit 1 and the earlier `.linked.asm` kept, a compile error with `-o` keeping the earlier `.exe`, and `nasm` missing (exit 3, run with a `PATH` without the tools).
 
-When `nasm` is on `PATH`, it also assembles every generated `.cg1.asm`, `.cg2.asm` and `.opt2.asm` with `nasm -f win32`.
+When `nasm` is on `PATH`, it also assembles every generated `.cg1.asm`, `.cg2.asm`, `.opt2.asm` and `.linked.asm` with `nasm -f win32`. When `nasm` and `gcc` are both present, it builds the five programs above with `icc -o`, runs them, checks their exit codes and that the result is `pei-i386`, and checks that a `LINKER_ERROR` leaves an earlier `.exe` unchanged. Otherwise these checks print `SKIP`.
 
 **What the x86 interpreter (`tests/asm_emulator.h`) does and does not prove:**
-- **Modelled:** `eax`/`ebx`/`ecx`/`edx`/`ebp`/`esp` and their 16- and 8-bit parts; memory operands of the form `[ebp ± k]`; the instructions CodeGen 1/2 and Optimizer 2 emit, plus `sar` (used only by mutation tests).
+- **Modelled:** `eax`/`ebx`/`ecx`/`edx`/`ebp`/`esp` and their 16- and 8-bit parts; memory operands of the form `[ebp ± k]`; the instructions CodeGen 1/2 and Optimizer 2 emit, plus `sar` (used only by mutation tests); `call _ExitProcess@4`, which ends the run with the pushed exit code so a linked program can be run from `_start`.
 - **Flags** are produced only by `cmp`. Every other instruction that changes flags on real hardware invalidates them, so a program that depends on such flags fails.
 - **`ebx`** must survive every call. Every run also checks for a balanced stack and for no access below `esp`.
 - **Not modelled:** `esi`/`edi`, instruction encoding, alignment and timing. That part is covered by the separate `nasm -f win32` check.
 
 **Golden files.**
 - `tests/golden/` holds the complete listings of the specification.
-- `computeHalf.cg2.asm` is reproduced byte-for-byte by CodeGen 2, `audit_module.opt1.ir` by Optimizer 1, and `computeHalf.opt2.asm` by Optimizer 2.
-- `min_return.linked.asm` is used only as an AsmReader/AsmWriter fixture until Phase 8 exists. It still shows `mov eax, 0`, which Optimizer 2 now emits as `xor eax, eax`; the specification records that this listing will be reconciled in Phase 8.
+- `computeHalf.cg2.asm` is reproduced byte-for-byte by CodeGen 2, `audit_module.opt1.ir` by Optimizer 1, `computeHalf.opt2.asm` by Optimizer 2, and `min_return.linked.asm` by the Linker.
+- `min_return.linked.asm` record 7 was reconciled in Phase 8 (together with §5.7-C) to `xor eax, eax`, which is what Optimizer 2 emits.
 - In `computeHalf.cg1.asm`, the three COMMENT fields that mention `%t0` are stored as `%25t0`, because §5.1 makes every COMMENT a Class A (percent-escaped) field. The §5.6-F listing in the specification is written the same way.
 
 Expected sample results (spec §2):
