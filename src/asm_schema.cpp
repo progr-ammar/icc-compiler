@@ -260,15 +260,13 @@ bool validateModule(const AsmModule& m, const Context& ctx, Violation& out) {
             return false;
         }
     }
-    // Section 5.6-B (Phase 5 and Phase 7 resolutions): @MEM_TEMP is present while an
-    // IR temporary still occupies a stack slot -- every temporary in .cg1.asm, and the
-    // temporaries CodeGen 2 keeps in memory in .cg2.asm and (copied unchanged by
-    // Optimizer 2) .opt2.asm. The specification does not define @MEM_TEMP for
-    // .opt1.asm or .linked.asm (Phase 8), so it stays rejected there.
-    if (!m.memTemps.empty() && m.format != "ICC_CG1_ASM" && m.format != "ICC_CG2_ASM" &&
-        m.format != "ICC_OPT2_ASM") {
-        return fail(out, -1, "@MEM_TEMP lines are defined only for .cg1.asm, .cg2.asm and .opt2.asm, not for " +
-                                 m.format);
+    // Section 5.6-B (Phase 5, 7 and 8 resolutions): @MEM_TEMP is present while an IR
+    // temporary still occupies a stack slot -- every temporary in .cg1.asm, and the
+    // temporaries CodeGen 2 keeps in memory in .cg2.asm, .opt2.asm and .linked.asm
+    // (copied unchanged by Optimizer 2 and the Linker, Section 5.7-B rule 2). Option B's
+    // .opt1.asm has no IR temporaries, so it stays rejected there.
+    if (!m.memTemps.empty() && m.format == "ICC_OPT1_ASM") {
+        return fail(out, -1, "@MEM_TEMP lines cannot appear in .opt1.asm (Option B has no IR temporaries)");
     }
     for (const MemTempInfo& t : m.memTemps) {
         const std::string what = "@MEM_TEMP " + t.tempName;

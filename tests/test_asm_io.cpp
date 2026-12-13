@@ -277,11 +277,11 @@ void testAIO7_Invariants(TestContext& ctx) {
     expectReaderError(ctx, mutate(ctx, l, "_start:                        ; @LBL | 11 | _start",
                                   "main:                          ; @LBL | 11 | main", "AIO7"), kInv,
                       "AIO7_duplicate_label");
-    const std::string withJump = mutate(ctx, l, "mov eax, 0                     ; @INS | 7 | mov | eax | 0 |",
+    const std::string withJump = mutate(ctx, l, "xor eax, eax                   ; @INS | 7 | xor | eax | eax |",
                                         "jmp L_X                        ; @INS | 7 | jmp | L_X | @NONE |", "AIO7");
     expectReaderError(ctx, withJump, kInv, "AIO7_jump_to_missing_label");
     const std::string branchElsewhere =
-        mutate(ctx, mutate(ctx, l, "mov eax, 0                     ; @INS | 7 | mov | eax | 0 |",
+        mutate(ctx, mutate(ctx, l, "xor eax, eax                   ; @INS | 7 | xor | eax | eax |",
                            "jmp L_X                        ; @INS | 7 | jmp | L_X | @NONE |", "AIO7"),
                "push eax                       ; @INS | 13 | push | eax | @NONE | int32 | -1 | pass eax as uExitCode",
                "L_X:                           ; @LBL | 13 | L_X | BRANCH_TARGET | _start | -1 | other function",
@@ -315,9 +315,9 @@ void testAIO7_Invariants(TestContext& ctx) {
     expectReaderError(ctx, mutate(ctx, g, "; @MEM_FUNC | computeHalf | 8", "; @MEM_FUNC | computeHalf | 8\n; @MEM_FUNC | ghost | 0",
                                   "AIO7"), kInv, "AIO7_mem_func_without_label");
     expectReaderError(ctx, mutate(ctx, g, "; @MEM_TEMP | %t0", "; @MEM_TEMP | %x0", "AIO7"), kInv, "AIO7_bad_temp_name");
-    // Phase 5 / Phase 7 resolutions of Section 5.6-B: a temporary that CodeGen 2 keeps in
-    // memory keeps its @MEM_TEMP line in .cg2.asm and .opt2.asm, fully validated. The
-    // specification does not define @MEM_TEMP for .opt1.asm or .linked.asm (still rejected)
+    // Phase 5 / 7 / 8 resolutions of Section 5.6-B: a temporary that CodeGen 2 keeps in
+    // memory keeps its @MEM_TEMP line in .cg2.asm, .opt2.asm and .linked.asm, fully
+    // validated; Option B's .opt1.asm has none (still rejected)
     AsmReader spillReader;
     const std::string spill = "; @MEM_SYM | 1 | res | computeHalf | 4 | -4\n; @MEM_TEMP | %t0 | computeHalf | 4 | -8";
     const std::string cg2Spill = mutate(ctx, mutate(ctx, c2, "; @MEM_FUNC | computeHalf | 4", "; @MEM_FUNC | computeHalf | 8",
@@ -331,9 +331,15 @@ void testAIO7_Invariants(TestContext& ctx) {
     expectReaderError(ctx, mutate(ctx, opt2Spill, "; @MEM_TEMP | %t0 | computeHalf | 4 | -8",
                                   "; @MEM_TEMP | %t0 | computeHalf | 4 | -4", "AIO7"),
                       kInv, "AIO7_opt2_mem_temp_still_fully_validated");
-    expectReaderError(ctx, mutate(ctx, mutate(ctx, l, "; @MEM_FUNC | main | 0", "; @MEM_FUNC | main | 4", "AIO7"),
-                                  "; @MEM_FUNC | main | 4", "; @MEM_FUNC | main | 4\n; @MEM_TEMP | %t0 | main | 4 | -4", "AIO7"),
-                      kInv, "AIO7_mem_temp_not_defined_for_linked");
+    // Phase 8 resolution (Section 5.7-B rule 2): the Linker copies @MEM_TEMP unchanged,
+    // and the lines are validated like everywhere else
+    const std::string linkedSpill = mutate(ctx, mutate(ctx, l, "; @MEM_FUNC | main | 0", "; @MEM_FUNC | main | 4", "AIO7"),
+                                           "; @MEM_FUNC | main | 4",
+                                           "; @MEM_FUNC | main | 4\n; @MEM_TEMP | %t0 | main | 4 | -4", "AIO7");
+    readText(ctx, linkedSpill, spillReader, "AIO7_mem_temp_allowed_in_linked");
+    expectReaderError(ctx, mutate(ctx, linkedSpill, "; @MEM_TEMP | %t0 | main | 4 | -4",
+                                  "; @MEM_TEMP | %t0 | main | 4 | -8", "AIO7"),
+                      kInv, "AIO7_linked_mem_temp_outside_frame");
     expectReaderError(ctx, mutate(ctx, c2, "; @MEM_SYM | 1 | res | computeHalf | 4 | -4",
                                   "; @MEM_SYM | 1 | res | computeHalf | 4 | -4\n; @MEM_TEMP | %t0 | computeHalf | 4 | -8",
                                   "AIO7"), kInv, "AIO7_cg2_mem_temp_outside_frame");

@@ -9,7 +9,7 @@ global main                    ; @DIR | 3 | GLOBAL | main | Citu main function
 main:                          ; @LBL | 4 | main | FUNC_ENTRY | main | 1 | main entry point
 push ebp                       ; @INS | 5 | push | ebp | @NONE | @NONE | 1 | save ebp
 mov ebp, esp                   ; @INS | 6 | mov | ebp | esp | @NONE | 1 | set frame pointer
-mov eax, 0                     ; @INS | 7 | mov | eax | 0 | int32 | 5 | return literal 0
+xor eax, eax                   ; @INS | 7 | xor | eax | eax | int32 | 5 | zero eax via xor (return literal 0)
 mov esp, ebp                   ; @INS | 8 | mov | esp | ebp | @NONE | 5 | restore esp
 pop ebp                        ; @INS | 9 | pop | ebp | @NONE | @NONE | 5 | restore ebp
 ret                            ; @INS | 10 | ret | @NONE | @NONE | int32 | 5 | return to _start

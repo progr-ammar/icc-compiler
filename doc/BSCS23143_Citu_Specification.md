@@ -36,14 +36,14 @@ The table below distinguishes what is specified in this document, what was check
 | **Citu Lexical Rules (33 Terminals)** | Yes | Reviewed by inspection against the grammar and samples | Yes (`Lexer`, `LexWriter`, `LexReader`; Phase 2) | Yes: `tests/test_lexer.cpp`, `tests/test_lex_writer.cpp`, `tests/test_lex_reader.cpp`, golden `min_return.lex` | Phase 1 (Nov 15) / Phase 2 (Nov 18) |
 | **77-Rule CFG & 39 × 33 LL(1) Parsing Table** | Yes | FIRST/FOLLOW sets and table recomputed from the 77 productions: 186 populated cells, 0 conflicts | Yes (table-driven LL(1) `Parser`; Phase 2) | Yes: `tests/test_parser.cpp` checks all 39 rows, the 186 populated cells and every rule | Phase 1 (Nov 15) / Phase 2 (Nov 18) |
 | **Three Sample Programs (`prog1`–`prog3`)** | Yes | Each program accepted by a table-driven LL(1) parse of the 77-rule grammar; token and AST-node counts recomputed (Section 2); type rules checked by hand | Yes (`.citu` source files) | Yes: lexed, parsed and semantically analyzed by `icc` in the unit and integration tests; the Section 2 token and AST-node counts are verified | Phase 1 (Nov 15) |
-| **C++ Data Structures & File Schemas** | Yes | Schema cross-check of every serialized field against the C++ structures; example files record-count checked | Partly: `Token`, `ASTNode` and the Section 4.1 symbol-table structures with the `.lex`, `.ast` and `.sym` Readers/Writers (Phases 2–3); IR and assembly structures not yet | Yes for `.lex`, `.ast` and `.sym` (golden files of Sections 5.2–5.4 reproduced byte-for-byte) | Phase 1 (Nov 15), coded in Phases 2–8 |
+| **C++ Data Structures & File Schemas** | Yes | Schema cross-check of every serialized field against the C++ structures; example files record-count checked | Yes: `Token`, `ASTNode`, the Section 4.1 symbol-table, IR and assembly structures, each with its Reader/Writer (Phases 2–8) | Yes: every golden file of Sections 5.2–5.7 reproduced byte-for-byte | Phase 1 (Nov 15), coded in Phases 2–8 |
 | **Phase 2: Citu Lexer & LL(1) Parser + AST** | Yes | Design audited; implementation verified | Yes (`Lexer`, `LexWriter`/`LexReader`, `Parser`, `AstWriter`/`AstReader`, `icc` CLI) | Yes: unit suites and the CLI integration test | Phase 2 (Due Nov 18) |
 | **Phase 3: Two-Pass Semantic Analyzer (`.sym`)** | Yes | Design audited; implementation verified; resolutions recorded in Section 5.4 | Yes (`SemanticAnalyzer`, `SymWriter`/`SymReader`, cross-file `.sym` imports, `icc` CLI `.sym` stage) | Yes: `tests/test_sym_writer.cpp`, `tests/test_sym_reader.cpp`, `tests/test_semantic.cpp` (every `SEMANTIC_ERROR_*` code), CLI integration test | Phase 3 (Due Nov 23) |
-| **Phase 4: CodeGen 1 (1-to-1 Translation)** | Yes | Design audited only; assembly examples hand-checked, not assembled | Not Yet Implemented | Not Yet Tested | Phase 4 (Due Nov 29) |
-| **Phase 5: CodeGen 2 (Refined Addressing)** | Yes | Design audited only | Not Yet Implemented | Not Yet Tested | Phase 5 (Due Dec 2) |
-| **Phase 6: Optimizer 1 (Hardware-Independent)** | Yes (placement locked to Option A, Section 1.4) | Design audited only | Not Yet Implemented | Not Yet Tested | Phase 6 (Due Dec 9) |
-| **Phase 7: Optimizer 2 (x86 Hardware-Specific)** | Yes | Design audited only | Not Yet Implemented | Not Yet Tested | Phase 7 (Due Dec 9) |
-| **Phase 8: Multi-File Linker & `.exe` Builder** | Yes | Design audited only; the NASM and MinGW-w64 command sequence has **not** been executed | Not Yet Implemented | Not Yet Tested | Phase 8 (Due Dec 13/20; exact date unconfirmed) |
+| **Phase 4: CodeGen 1 (1-to-1 Translation)** | Yes | Design audited; implementation verified | Yes (`IrBuilder`, `IrWriter`/`IrReader`, `AsmWriter`/`AsmReader`, `CodeGen1`) | Yes: IR and assembly I/O suites, `tests/test_ir_builder.cpp`, `tests/test_codegen1.cpp`, `nasm -f win32` | Phase 4 (Due Nov 29) |
+| **Phase 5: CodeGen 2 (Refined Addressing)** | Yes (Phase 5 resolution in Section 5.6-E) | Design audited; implementation verified | Yes (`CodeGen2`) | Yes: `tests/test_codegen2.cpp` (x86 interpreter differential), `nasm -f win32` | Phase 5 (Due Dec 2) |
+| **Phase 6: Optimizer 1 (Hardware-Independent)** | Yes (placement locked to Option A, Section 1.4) | Design audited; implementation verified | Yes (`Optimizer1`) | Yes: `tests/test_optimizer1.cpp` (golden, differential, mutation) | Phase 6 (Due Dec 9) |
+| **Phase 7: Optimizer 2 (x86 Hardware-Specific)** | Yes (Phase 7 resolutions in Section 5.6-E) | Design audited; implementation verified | Yes (`Optimizer2`) | Yes: `tests/test_optimizer2.cpp` (golden, differential, negative, mutation), `nasm -f win32` | Phase 7 (Due Dec 9) |
+| **Phase 8: Multi-File Linker & `.exe` Builder** | Yes (Phase 8 resolutions in Section 5.7-B) | Design audited; implementation verified; the NASM + MinGW-w64 GCC sequence of Section 5.7-D was executed | Yes (`Linker`, `icc -o`) | Yes: `tests/test_linker.cpp`, `nasm -f win32`, native PE32 `.exe` exit codes | Phase 8 (Due Dec 13/20; exact date unconfirmed) |
 
 ### 1.3 Requirements, Design Decisions, and Instructor-Dependent Decisions
 
@@ -70,7 +70,7 @@ The three groups below are kept strictly separate. The professor-mandated list i
 | # | Decision | Status in this document |
 | :--- | :--- | :--- |
 | C1 | **Placement of Optimizer 1** (hardware-independent): before CodeGen 1 on a target-neutral IR (Option A) or after CodeGen 2 on assembly (Option B) | **Resolved: locked to Option A (target-neutral IR)**; see Section 1.4 |
-| C2 | Whether the course permits an external assembler and linker (`nasm` + MinGW-w64) for the final `.exe`, or expects `icc` itself to emit the PE32 image | Specified with external tools; **unconfirmed** |
+| C2 | Whether the course permits an external assembler and linker (`nasm` + MinGW-w64) for the final `.exe`, or expects `icc` itself to emit the PE32 image | **Resolved (Phase 8): external tools.** `icc ... -o app.exe` writes `app.linked.asm` itself and then invokes `nasm -f win32` and the MinGW-w64 GCC driver (Section 5.7-D) |
 | C3 | Whether 32-bit x86 / NASM / Windows is the required target (the CLI example `app.exe` implies Windows; the CPU and assembler are ICC choices) | Specified as 32-bit x86 NASM; **unconfirmed** |
 | C4 | Exact due date of Phase 8 (`Dec 13` or `Dec 20`) | Left as `Dec 13/20` |
 
@@ -1012,7 +1012,7 @@ Assembly stage files and their tags: `.cg1.asm` (`ICC_CG1_ASM`), `.cg2.asm` (`IC
   `; @MEM_STRUCT | STRUCT_NAME | TOTAL_SLOT_BYTES | FIELD_LAYOUT` (field layout is Class C, e.g. `width:0:4,height:4:4`)
   `; @MEM_FUNC | FUNC_NAME | STACK_FRAME_BYTES`
   `; @MEM_SYM | SYM_ID | IDENT_NAME | ENCLOSING_FUNC | ARCH_BYTE_SIZE | EBP_OFFSET`
-  `; @MEM_TEMP | TEMP_NAME | ENCLOSING_FUNC | ARCH_BYTE_SIZE | EBP_OFFSET` (present whenever an IR temporary still occupies a stack slot: in `.cg1.asm` for every temporary, and in `.cg2.asm` and `.opt2.asm` for each temporary that CodeGen 2 keeps in memory, Section 5.6-E; Optimizer 2 copies these lines unchanged; this section does not define `; @MEM_TEMP` for `.opt1.asm` or `.linked.asm`)
+  `; @MEM_TEMP | TEMP_NAME | ENCLOSING_FUNC | ARCH_BYTE_SIZE | EBP_OFFSET` (present whenever an IR temporary still occupies a stack slot: in `.cg1.asm` for every temporary, and in `.cg2.asm`, `.opt2.asm` and `.linked.asm` for each temporary that CodeGen 2 keeps in memory, Section 5.6-E; Optimizer 2 and the Linker copy these lines unchanged; this section does not define `; @MEM_TEMP` for `.opt1.asm`)
   `; @END_FILE`
 - **Counted payload lines (`REC_ID` `0 .. M-1`):**
   1. `<nasm_directive> ; @DIR | REC_ID | DIR_KIND | SYM_NAME | COMMENT` (5 pipe-separated fields)
@@ -1041,7 +1041,7 @@ Assembly stage files and their tags: `.cg1.asm` (`ICC_CG1_ASM`), `.cg2.asm` (`IC
 
   The surviving temporaries are then renumbered into consecutive 4-byte slots directly below the function's locals, in `%t` order, and every `[ebp - k]` operand that names them is rewritten. `; @MEM_FUNC` and the prologue `sub esp, N` both equal the new frame size, and `sub esp` is omitted when `N = 0`. In the record that receives an eliminated value, a `store into <x>` comment becomes `store <what> into <x>` (for example `store quotient into res`, Section 5.6-F).
 
-  This resolution covers `.cg2.asm`; Phase 7 extends it to `.opt2.asm` (below). The merging rules of Section 5.7-B (which copy `; @MEM_STRUCT`, `; @MEM_FUNC` and `; @MEM_SYM`) do not yet say how a temporary kept in memory is carried into `.linked.asm`. Phase 8 must settle that; until then `AsmReader` rejects `; @MEM_TEMP` in `.linked.asm`.
+  This resolution covers `.cg2.asm`; Phase 7 extends it to `.opt2.asm` (below), and Phase 8 to `.linked.asm` (Section 5.7-B rule 2).
 - **Optimizer 2** (x86-specific): unsigned multiplication or division by $2^k$ $\rightarrow$ `shl`/`shr` by $k$ (`uint32` on `eax`, `uint16` on `ax`); signed multiplication by $2^k$ $\rightarrow$ `shl`; `mov reg, 0` $\rightarrow$ `xor reg, reg` (only where flags are not live); forwarding of a 32-bit `mov [m], r` immediately followed by `mov r, [m]` (the reload is deleted; for `char`/16-bit slots the reload is kept because it re-normalizes the value); loop-counter register promotion (callee-saved registers must be saved and restored). **Signed division by a power of two is never replaced by `sar`**, because arithmetic shift rounds toward negative infinity whereas `idiv` truncates toward zero.
 - **Phase 7 resolutions (Optimizer 2).** Optimizer 2 reads only `<prog>.cg2.asm` (through `AsmReader`) and writes `<prog>.opt2.asm` (`ICC_OPT2_ASM`, through `AsmWriter`). Each rule below is applied only when its preconditions are proved. The proof uses a backward liveness analysis over each function's records for `ecx`, `edx` and `EFLAGS`, with these conventions:
   - labels start blocks; `je` has two successors and `jmp` one, and loop back-edges are followed;
@@ -1065,7 +1065,7 @@ Assembly stage files and their tags: `.cg1.asm` (`ICC_CG1_ASM`), `.cg2.asm` (`IC
      - A forwarded store's comment becomes `store into <name>; <r> already holds the <what>`, where `<name>` is the destination the store's comment names (`... into <name>`), or else the symbol or temporary at that offset, and `<what>` is the deleted reload's comment without its leading `load ` and trailing ` <name>` (`value` when nothing remains).
      - Every other kept record is unchanged, and `REC_ID` and `@TOTAL_RECORDS` are renumbered.
      - These conventions reproduce `computeHalf.opt2.asm` (Section 5.6-F).
-  8. **`min_return.linked.asm` (Section 5.7-C):** rule 5 turns the `mov eax, 0` of `min_return`'s `main` into `xor eax, eax` in `min_return.opt2.asm`. The Section 5.7-C listing still shows `mov eax, 0`; it will be reconciled in Phase 8.
+  8. **`min_return.linked.asm` (Section 5.7-C):** rule 5 turns the `mov eax, 0` of `min_return`'s `main` into `xor eax, eax` in `min_return.opt2.asm`. Phase 8 reconciled the Section 5.7-C listing accordingly (record 7).
 
 #### F. Complete `computeHalf` Assembly Chain (Option A; source and IR above)
 `computeHalf.citu` has `base` at `[ebp + 8]`, local `res` at `[ebp - 4]`; in `.cg1.asm` the temporary `%t0` has the extra slot `[ebp - 8]`, so `N = 8`.
@@ -1161,7 +1161,7 @@ Assembly stage files and their tags: `.cg1.asm` (`ICC_CG1_ASM`), `.cg2.asm` (`IC
 #### B. Deterministic Merging Rules (`<prog_0>.opt2.asm ... <prog_{K-1}>.opt2.asm` $\rightarrow$ `<out>.linked.asm`)
 For $K$ input modules $M_0, \dots, M_{K-1}$ in command-line order:
 1. **Cross-file verification:** from all `.sym` files, check that exactly one `IS_EXTERNAL == 0` definition of `main` with signature `fn int32 main ( )` exists (`LINKER_ERROR_MISSING_MAIN`, `LINKER_ERROR_MULTIPLE_MAIN`), that no function or struct has two `IS_EXTERNAL == 0` definitions (`LINKER_ERROR_DUPLICATE_DEFINITION`), and that each `IS_EXTERNAL == 1` import resolves to a definition with identical signature (`LINKER_ERROR_UNRESOLVED_EXTERNAL`, `LINKER_ERROR_SIGNATURE_MISMATCH`).
-2. **Memory-map consolidation:** deduplicate `; @MEM_STRUCT` by `STRUCT_NAME`; copy all `; @MEM_FUNC` lines; copy all `; @MEM_SYM` lines, renumbering `SYM_ID` sequentially from `0` while keeping `ENCLOSING_FUNC` and `EBP_OFFSET`.
+2. **Memory-map consolidation:** deduplicate `; @MEM_STRUCT` by `STRUCT_NAME`; copy all `; @MEM_FUNC` lines; copy all `; @MEM_SYM` lines, renumbering `SYM_ID` sequentially from `0` while keeping `ENCLOSING_FUNC` and `EBP_OFFSET`; copy all `; @MEM_TEMP` lines unchanged (Phase 8 resolution: the temporaries CodeGen 2 kept in memory still occupy their slots, Section 5.6-B).
 3. **Directive consolidation:** emit one `section .text` as record `0`, then `extern _ExitProcess@4` and `global _start`; keep `GLOBAL` directives for every defined Citu function; **drop** the `EXTERN` directives of Citu functions that are defined in another input module (they are now defined in the merged file).
 4. **Labels:** `FUNC_ENTRY` labels keep their exact function name so `call <name>` resolves across modules. Every `BRANCH_TARGET` label of module $M_m$ is prefixed with `M<m>_` (`L_ENDIF_1` $\rightarrow$ `M0_L_ENDIF_1`) in its `; @LBL` record **and** in every jump of $M_m$ that references it, in both the metadata columns and the NASM text. (User function names cannot collide with these prefixes or with `_start`: Section 3.4 rule 5.)
 5. **Process entry and termination (`_start`):** the Linker appends four records at the end:
@@ -1170,9 +1170,31 @@ For $K$ input modules $M_0, \dots, M_{K-1}$ in command-line order:
    3. `push eax` (the `UINT uExitCode` argument)
    4. `call _ExitProcess@4` (Win32 `stdcall`: the callee removes its own argument, so no `add esp` follows, and the call never returns)
 6. **Renumbering:** all records are renumbered contiguously from `0`, and `@TOTAL_RECORDS` is written, so the linked file is itself a valid structured assembly file passing `AsmReader`.
+7. **Phase 8 resolutions.**
+   - **Inputs:** the Linker reads each module's `<prog>.opt2.asm` (through `AsmReader`, tag `ICC_OPT2_ASM`) and `<prog>.sym` (through `SymReader`), in command-line order; module `m` is the `m`-th input (from `0`). It never changes an instruction of a module: it only checks, merges, prefixes branch labels and appends `_start`.
+   - **Checks (rule 1):**
+     - A `main` that is not `fn int32 main ( )` does not count as a definition of `main`.
+     - An imported function must match its definition's return type and parameter types (in order).
+     - An imported struct must match its definition's field names and types (in order).
+     - A struct or function name defined twice is `LINKER_ERROR_DUPLICATE_DEFINITION`; for `main` it is `LINKER_ERROR_MULTIPLE_MAIN`.
+     - Reading or format errors are the `FATAL_IO_*` codes of the Readers.
+   - **Header order:** record 0 `section .text`, then `extern _ExitProcess@4`, then `global _start`, then one `global <name>` for every defined Citu function, in module order and, within a module, in its original order. The modules' own `section`, `global` and resolved `extern` directives are not repeated. Then the code of each module in order, then `_start`.
+   - **Comments (they reproduce Section 5.7-C):**
+     - `section .text`: `merged code section`.
+     - `extern _ExitProcess@4`: `Win32 kernel32 process exit API`.
+     - `global _start`: `PE32 entry point symbol`.
+     - `global main`: `Citu main function`; every other `global <name>`: `Citu function <name>`.
+     - The `main:` label: `main entry point`, and every `ret` of `main`: `return to _start`.
+     - The `_start` records: `Windows PE32 entry point`, `invoke Citu main`, `pass eax as uExitCode`, `terminate the Win32 process`.
+     - Every other record keeps its comment, `DATA_TYPE` and `AST_NODE_ID`.
+   - **Output names (CLI):**
+     - With `-o <path>` (a trailing `.exe` is removed), the outputs are `<path>.linked.asm`, `<path>.obj` and `<path>.exe`. A `<path>` without a directory part is placed in the `-d` directory when one is given.
+     - `--stop-after link` without `-o` names `<path>` after the first input file, in that file's output directory.
+     - Each output is written to a temporary file and renamed only on success; a failure never deletes an older output, and `icc` says that it was left in place.
+     - Exit status `1` for `LINKER_ERROR_*`, `3` when `nasm` or `gcc` is missing or fails.
 
 #### C. Complete `min_return.linked.asm` (15 counted records `0..14`)
-Built from `min_return.citu` (Section 5.2); `main` has no locals, so its frame size is `0` and no `sub esp` is emitted. (Phase 7 note: Optimizer 2 rule 5 of Section 5.6-E emits `xor eax, eax` for record 7's `mov eax, 0`; this listing will be reconciled in Phase 8.)
+Built from `min_return.citu` (Section 5.2); `main` has no locals, so its frame size is `0` and no `sub esp` is emitted. Record 7 is `xor eax, eax`, as emitted by Optimizer 2 rule 5 of Section 5.6-E (reconciled in Phase 8; earlier versions of this listing showed `mov eax, 0`).
 ```nasm
 ; @FORMAT | ICC_LINKED_ASM | v1.0
 ; @SOURCE | min_return.citu
@@ -1185,7 +1207,7 @@ global main                    ; @DIR | 3 | GLOBAL | main | Citu main function
 main:                          ; @LBL | 4 | main | FUNC_ENTRY | main | 1 | main entry point
 push ebp                       ; @INS | 5 | push | ebp | @NONE | @NONE | 1 | save ebp
 mov ebp, esp                   ; @INS | 6 | mov | ebp | esp | @NONE | 1 | set frame pointer
-mov eax, 0                     ; @INS | 7 | mov | eax | 0 | int32 | 5 | return literal 0
+xor eax, eax                   ; @INS | 7 | xor | eax | eax | int32 | 5 | zero eax via xor (return literal 0)
 mov esp, ebp                   ; @INS | 8 | mov | esp | ebp | @NONE | 5 | restore esp
 pop ebp                        ; @INS | 9 | pop | ebp | @NONE | @NONE | 5 | restore ebp
 ret                            ; @INS | 10 | ret | @NONE | @NONE | int32 | 5 | return to _start
@@ -1196,18 +1218,22 @@ call _ExitProcess@4            ; @INS | 14 | call | _ExitProcess@4 | @NONE | kha
 ; @END_FILE
 ```
 
-#### D. Windows Toolchain Commands (status: not executed during this audit)
-A Windows PE32 executable needs a **Windows-targeting 32-bit toolchain**; a Linux `gcc -m32` produces ELF, not PE32. With NASM and MinGW-w64 installed:
+#### D. Windows Toolchain Commands (status: executed in Phase 8)
+A Windows PE32 executable needs a **Windows-targeting 32-bit toolchain**; a Linux `gcc -m32` produces ELF, not PE32. `icc ... -o app.exe` runs these two commands itself, with every path quoted:
 ```powershell
 # Step 1: assemble the merged source into a 32-bit Windows COFF object
 nasm -f win32 app.linked.asm -o app.obj
 
-# Step 2: link against kernel32 with the entry point _start (no C runtime)
-i686-w64-mingw32-ld -mi386pe app.obj -e _start -lkernel32 -o app.exe
-# Alternative via the GCC driver without the C start-up files:
-# i686-w64-mingw32-gcc -m32 -nostdlib -Wl,-e,_start app.obj -lkernel32 -o app.exe
+# Step 2: link against kernel32 with the entry point _start (no C runtime), via the MinGW-w64 GCC driver
+gcc -m32 -nostdlib -Wl,-e,_start app.obj -lkernel32 -o app.exe
+# Equivalent with the linker directly (the import-library directory must then be given):
+# ld -mi386pe app.obj -e _start -L<mingw-w64 i686 lib directory> -lkernel32 -o app.exe
 ```
-If the linker cannot find `libkernel32.a`, add `-L<mingw-w64 i686 lib directory>`. The sequence follows the documented NASM `win32` format and MinGW-w64 import-library behaviour, but because the toolchain was not available during this audit, it must be run once on the submission machine before it is described as working. The exit code of `app.exe` is the value returned by `main`.
+**Verified (Phase 8 audit and implementation)** with NASM 2.16.03 and MinGW-w64 GCC 8.1.0 (i686) / GNU ld 2.30 (`i386pe`):
+- The result is a `pei-i386` executable.
+- The GCC driver finds `libkernel32.a` without `-L`.
+- The `i686-w64-mingw32-ld` name of earlier versions of this section does not exist in that installation; `ld -mi386pe` is the same linker.
+- The exit code of `app.exe` is the value returned by `main`: `min_return` 0, `prog1_geometry` 100, `prog2_payroll` 0, `prog3_grades` 143, `multi_lib` + `multi_app` 7.
 
 ---
 
