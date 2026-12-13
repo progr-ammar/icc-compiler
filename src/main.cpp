@@ -1,5 +1,5 @@
-// icc — ITU Compiler Collection command-line driver (Phases 2-7: front end, IR Builder, Optimizer 1,
-// CodeGen 1 and 2, Optimizer 2).
+// icc — ITU Compiler Collection command-line driver (all phases: front end, IR Builder, Optimizer 1,
+// CodeGen 1 and 2, Optimizer 2, Linker and the external nasm / gcc PE32 build).
 //
 // Implements the file-decoupled front end of Specification v1.4, Section 1.1:
 //
@@ -12,11 +12,15 @@
 //   <prog>.opt1.ir + <prog>.sym --IrReader / SymReader--> CodeGen1 --AsmWriter--> <prog>.cg1.asm
 //   <prog>.cg1.asm          --AsmReader-->             CodeGen2 --AsmWriter--> <prog>.cg2.asm
 //   <prog>.cg2.asm          --AsmReader-->             Optimizer2 --AsmWriter--> <prog>.opt2.asm
+//   every <prog>.opt2.asm + <prog>.sym --AsmReader / SymReader--> Linker --AsmWriter--> <out>.linked.asm
+//   <out>.linked.asm --nasm -f win32--> <out>.obj --gcc -m32 -nostdlib -lkernel32--> <out>.exe
 //
 // No stage receives another stage's in-memory data: each one is handed only file
 // paths and reconstructs its input with the matching Reader.
 
+#include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <set>
@@ -29,6 +33,7 @@
 #include "codegen1.h"
 #include "codegen2.h"
 #include "ir_builder.h"
+#include "linker.h"
 #include "optimizer1.h"
 #include "optimizer2.h"
 #include "lex_writer.h"
@@ -39,8 +44,8 @@
 namespace {
 
 const char* const kVersion =
-    "icc 0.8.0 (Phases 2-7: Lexer, LL(1) Parser, AST, Semantic Analyzer, IR Builder, Optimizer 1, CodeGen 1, "
-    "CodeGen 2, Optimizer 2; Citu spec v1.4)";
+    "icc 1.0.0 (Phases 2-8: Lexer, LL(1) Parser, AST, Semantic Analyzer, IR Builder, Optimizer 1, CodeGen 1, "
+    "CodeGen 2, Optimizer 2, Linker; Citu spec v1.4)";
 
 enum ExitCode {
     kExitOk = 0,
@@ -49,12 +54,14 @@ enum ExitCode {
     kExitIo = 3             // cannot read source / write intermediate file
 };
 
-enum class StopAfter { Lex, Parse, Sema, Ir, Opt1, Cg1, Cg2, Opt2 };
+enum class StopAfter { Lex, Parse, Sema, Ir, Opt1, Cg1, Cg2, Opt2, Link, Exe };
 
 struct Options {
     std::vector<std::string> inputs;
     std::string outDir;              // empty => alongside each source file
     StopAfter stopAfter = StopAfter::Opt2;
+    bool stopAfterGiven = false;     // --stop-after appeared on the command line
+    std::string output;              // -o <path>; empty => no executable requested
     bool quiet = false;
 };
 
@@ -70,6 +77,11 @@ void printUsage(std::ostream& os) {
           "  <file>.opt1.ir + <file>.sym -> <file>.cg1.asm (IrReader + SymReader + CodeGen 1 + AsmWriter)\n"
           "  <file>.cg1.asm          -> <file>.cg2.asm (AsmReader + CodeGen 2 + AsmWriter)\n"
           "  <file>.cg2.asm          -> <file>.opt2.asm (AsmReader + Optimizer 2 + AsmWriter)\n"
+          "With -o <out>.exe (or --stop-after link), every <file>.opt2.asm and <file>.sym\n"
+          "is then linked (Linker + AsmWriter) into <out>.linked.asm, and with -o the external\n"
+          "tools build the PE32 executable:\n"
+          "  nasm -f win32 <out>.linked.asm -o <out>.obj\n"
+          "  gcc -m32 -nostdlib -Wl,-e,_start <out>.obj -lkernel32 -o <out>.exe\n"
           "Files on one command line form one program: each file imports Sections 1-2\n"
           "of the .sym files of the files before it, so providers must come first.\n"
           "If a file fails semantic analysis, IR building or code generation, the files after it are\n"
@@ -79,13 +91,17 @@ void printUsage(std::ostream& os) {
           "  -d, --out-dir <dir>     Write .lex/.ast/.sym/.ir/.opt1.ir/.cg1.asm/.cg2.asm/.opt2.asm into <dir>\n"
           "                          (must exist).\n"
           "                          Default: the directory of each source file.\n"
-          "  --stop-after <stage>    'lex', 'parse', 'sema', 'ir', 'opt1', 'cg1', 'cg2', or 'opt2' (default).\n"
+          "  --stop-after <stage>    'lex', 'parse', 'sema', 'ir', 'opt1', 'cg1', 'cg2', 'opt2' (default\n"
+          "                          without -o) or 'link' (write <out>.linked.asm only).\n"
+          "  -o <out>[.exe]          Link the program and build <out>.linked.asm, <out>.obj and\n"
+          "                          <out>.exe. A bare file name is placed in the -d directory.\n"
+          "                          Without -o, --stop-after link names <out> after the first input.\n"
           "  -q, --quiet             Print diagnostics only.\n"
           "  -h, --help              Show this help.\n"
           "  --version               Show version information.\n"
           "\n"
-          "Exit status: 0 success, 1 lexical/syntax/semantic/format error, 2 usage error,\n"
-          "3 I/O error. Linking (.linked.asm, .obj) and '-o app.exe' are not part of this build.\n";
+          "Exit status: 0 success, 1 lexical/syntax/semantic/linker/format error, 2 usage error,\n"
+          "3 I/O error, or nasm / gcc missing or failing.\n";
 }
 
 bool endsWith(const std::string& s, const std::string& suffix) {
@@ -194,8 +210,8 @@ int parseArguments(int argc, char** argv, Options& opts, bool& exitEarly) {
         }
         if (arg == "--stop-after") {
             if (i + 1 >= argc) {
-                std::cerr << "icc: error: --stop-after requires 'lex', 'parse', 'sema', 'ir', 'opt1', 'cg1', 'cg2' or "
-                             "'opt2'\n";
+                std::cerr << "icc: error: --stop-after requires 'lex', 'parse', 'sema', 'ir', 'opt1', 'cg1', 'cg2', "
+                             "'opt2' or 'link'\n";
                 return kExitUsage;
             }
             const std::string stage = argv[++i];
@@ -215,17 +231,27 @@ int parseArguments(int argc, char** argv, Options& opts, bool& exitEarly) {
                 opts.stopAfter = StopAfter::Cg2;
             } else if (stage == "opt2") {
                 opts.stopAfter = StopAfter::Opt2;
+            } else if (stage == "link") {
+                opts.stopAfter = StopAfter::Link;
             } else {
                 std::cerr << "icc: error: unknown stage '" << stage
-                          << "' (expected 'lex', 'parse', 'sema', 'ir', 'opt1', 'cg1', 'cg2' or 'opt2')\n";
+                          << "' (expected 'lex', 'parse', 'sema', 'ir', 'opt1', 'cg1', 'cg2', 'opt2' or 'link')\n";
                 return kExitUsage;
             }
+            opts.stopAfterGiven = true;
             continue;
         }
         if (arg == "-o") {
-            std::cerr << "icc: error: '-o' (executable output) belongs to Phase 8 and is not "
-                         "implemented in this build\n";
-            return kExitUsage;
+            if (i + 1 >= argc) {
+                std::cerr << "icc: error: -o requires an output path (for example app.exe)\n";
+                return kExitUsage;
+            }
+            opts.output = argv[++i];
+            if (opts.output.empty() || opts.output.find_first_of("\"%") != std::string::npos) {
+                std::cerr << "icc: error: -o path must not be empty or contain '\"' or '%'\n";
+                return kExitUsage;
+            }
+            continue;
         }
         if (!arg.empty() && arg[0] == '-') {
             std::cerr << "icc: error: unknown option '" << arg << "'\n";
@@ -238,6 +264,14 @@ int parseArguments(int argc, char** argv, Options& opts, bool& exitEarly) {
         std::cerr << "icc: error: no input files\n";
         printUsage(std::cerr);
         return kExitUsage;
+    }
+    if (!opts.output.empty()) {
+        if (!opts.stopAfterGiven) {
+            opts.stopAfter = StopAfter::Exe;
+        } else if (opts.stopAfter != StopAfter::Link) {
+            std::cerr << "icc: error: -o needs the link stage; combine it only with --stop-after link\n";
+            return kExitUsage;
+        }
     }
     std::set<std::string> outputs;
     for (const std::string& in : opts.inputs) {
@@ -489,6 +523,164 @@ int runOptimizer2(const UnitPaths& p, std::size_t& recordCount) {
     return kExitOk;
 }
 
+// ---------------------------------------------------------------------------
+// Phase 8: linking and the external PE32 build
+// ---------------------------------------------------------------------------
+
+// <out> without extension: from -o (a trailing .exe removed; a bare name goes into the
+// -d directory), otherwise named after the first input in its output directory
+std::string outputBase(const Options& opts) {
+    if (!opts.output.empty()) {
+        std::string base = opts.output;
+        if (base.size() > 4) {
+            std::string ext = base.substr(base.size() - 4);
+            for (char& c : ext) {
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }
+            if (ext == ".exe") {
+                base.erase(base.size() - 4);
+            }
+        }
+        if (base.find_first_of("/\\") == std::string::npos && !opts.outDir.empty()) {
+            base = joinDir(opts.outDir, base);
+        }
+        return base;
+    }
+    const UnitPaths first = unitPathsFor(opts.inputs.front(), opts);
+    return first.ast.substr(0, first.ast.size() - std::string(".ast").size());
+}
+
+void noteKeptStaleOutput(const std::string& path) {
+    if (fileExists(path)) {
+        std::cerr << "icc: note: existing '" << path << "' from an earlier run was left unchanged; "
+                     "it does not correspond to the current program\n";
+    }
+}
+
+// Every argument quoted. On Windows std::system() runs `cmd /c <line>`, and cmd strips
+// the first and the last quote of the line when it starts with a quote, so the whole
+// line is wrapped in one more pair of quotes; paths with spaces then reach the tool
+// intact ('"' and '%' are refused in -o paths).
+std::string commandLine(const std::vector<std::string>& args, bool silent) {
+    std::string line;
+    for (const std::string& a : args) {
+        line += (line.empty() ? "\"" : " \"") + a + "\"";
+    }
+#ifdef _WIN32
+    if (silent) {
+        line += " >NUL 2>&1";
+    }
+    return "\"" + line + "\"";
+#else
+    if (silent) {
+        line += " >/dev/null 2>&1";
+    }
+    return line;
+#endif
+}
+
+int runTool(const std::vector<std::string>& args, bool silent = false) {
+    std::cout.flush();
+    std::cerr.flush();
+    return std::system(commandLine(args, silent).c_str());
+}
+
+bool toolAvailable(const std::string& tool, const std::string& versionFlag) {
+    return runTool({tool, versionFlag}, true) == 0;
+}
+
+// Replaces `finalPath` by `tmpPath` (only called after the tool or writer succeeded)
+bool moveIntoPlace(const std::string& tmpPath, const std::string& finalPath) {
+    std::remove(finalPath.c_str());
+    if (std::rename(tmpPath.c_str(), finalPath.c_str()) != 0) {
+        std::remove(tmpPath.c_str());
+        std::cerr << "icc: error: cannot move '" << tmpPath << "' to '" << finalPath << "'\n";
+        return false;
+    }
+    return true;
+}
+
+int runLinkAndBuild(const Options& opts) {
+    const std::string base = outputBase(opts);
+    const std::string linked = base + ".linked.asm";
+    const std::string obj = base + ".obj";
+    const std::string exe = base + ".exe";
+    const bool buildExe = opts.stopAfter == StopAfter::Exe;
+
+    std::vector<Linker::Unit> units;
+    for (const std::string& input : opts.inputs) {
+        const UnitPaths p = unitPathsFor(input, opts);
+        units.push_back(Linker::Unit{p.opt2, p.sym});
+    }
+    Linker linker;
+    if (!linker.link(units)) {
+        std::cerr << linker.getErrorMessage() << "\n";
+        noteKeptStaleOutput(linked);
+        if (buildExe) {
+            noteKeptStaleOutput(obj);
+            noteKeptStaleOutput(exe);
+        }
+        return linker.getErrorCode().empty() ? kExitIo : kExitCompileError;
+    }
+    const std::string linkedTmp = linked + ".tmp";
+    std::remove(linkedTmp.c_str());
+    if (!linker.writeLinked(linkedTmp)) {
+        std::remove(linkedTmp.c_str());
+        std::cerr << "icc: error: " << linker.getErrorMessage() << "\n";
+        noteKeptStaleOutput(linked);
+        return linker.getErrorCode().empty() ? kExitIo : kExitCompileError;
+    }
+    if (!moveIntoPlace(linkedTmp, linked)) {
+        return kExitIo;
+    }
+    if (!opts.quiet) {
+        std::cout << "linked " << opts.inputs.size() << " module(s): " << linker.getModule().records.size()
+                  << " asm records -> " << linked << "\n";
+    }
+    if (!buildExe) {
+        return kExitOk;
+    }
+
+    // External toolchain (Section 5.7-D; Decision C2 = external tools)
+    for (const auto& tool : {std::make_pair(std::string("nasm"), std::string("-v")),
+                             std::make_pair(std::string("gcc"), std::string("--version"))}) {
+        if (!toolAvailable(tool.first, tool.second)) {
+            std::cerr << "icc: error: '" << tool.first << "' was not found on PATH; it is needed to build '" << exe
+                      << "' (" << linked << " was written)\n";
+            noteKeptStaleOutput(obj);
+            noteKeptStaleOutput(exe);
+            return kExitIo;
+        }
+    }
+    const std::string objTmp = base + ".tmp.obj";
+    std::remove(objTmp.c_str());
+    if (runTool({"nasm", "-f", "win32", linked, "-o", objTmp}) != 0) {
+        std::remove(objTmp.c_str());
+        std::cerr << "icc: error: nasm -f win32 failed on '" << linked << "'\n";
+        noteKeptStaleOutput(obj);
+        noteKeptStaleOutput(exe);
+        return kExitIo;
+    }
+    if (!moveIntoPlace(objTmp, obj)) {
+        return kExitIo;
+    }
+    const std::string exeTmp = base + ".tmp.exe";
+    std::remove(exeTmp.c_str());
+    if (runTool({"gcc", "-m32", "-nostdlib", "-Wl,-e,_start", obj, "-lkernel32", "-o", exeTmp}) != 0) {
+        std::remove(exeTmp.c_str());
+        std::cerr << "icc: error: gcc could not link '" << obj << "' into a PE32 executable\n";
+        noteKeptStaleOutput(exe);
+        return kExitIo;
+    }
+    if (!moveIntoPlace(exeTmp, exe)) {
+        return kExitIo;
+    }
+    if (!opts.quiet) {
+        std::cout << "built " << obj << " and " << exe << "\n";
+    }
+    return kExitOk;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -598,6 +790,19 @@ int main(int argc, char** argv) {
             }
             std::cout << "\n";
         }
+    }
+    if (opts.stopAfter >= StopAfter::Link) {
+        if (worst != kExitOk) {
+            const std::string base = outputBase(opts);
+            std::cerr << "icc: note: the program was not linked because a file failed to compile\n";
+            noteKeptStaleOutput(base + ".linked.asm");
+            if (opts.stopAfter == StopAfter::Exe) {
+                noteKeptStaleOutput(base + ".obj");
+                noteKeptStaleOutput(base + ".exe");
+            }
+            return worst;
+        }
+        return runLinkAndBuild(opts);
     }
     return worst;
 }

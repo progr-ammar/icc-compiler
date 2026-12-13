@@ -18,6 +18,7 @@
 //     not depend on flags it did not set with cmp;
 //   * callee-saved ebx must be preserved by every call (checked at each return) and
 //     by the function under test; esi / edi are not modelled;
+//   * call _ExitProcess@4 (Phase 8 _start) ends the run with the pushed exit code;
 //   * #DE is modelled for a zero divisor and a quotient overflow; instruction
 //     encoding, alignment and timing are not modelled.
 
@@ -39,6 +40,7 @@ struct Result {
     long steps = 0;
     long memOps = 0;   // [ebp +/- k] operand reads and writes (push / pop not included)
     long calls = 0;    // function invocations, including the one under test
+    bool exited = false;   // the program ended through call _ExitProcess@4 (eax = exit code)
 };
 
 class Machine {
@@ -173,6 +175,15 @@ public:
                     }
                 } else if (op == "call") {
                     const auto t = entry_.find(a);
+                    if (t == entry_.end() && a == "_ExitProcess@4") {
+                        // Win32 ExitProcess (stdcall, never returns): the process ends with
+                        // the pushed uExitCode, as the Phase 8 _start stub expects
+                        res.ok = true;
+                        res.exited = true;
+                        res.eax = load(esp_, 4);
+                        res.memOps = memOps_;
+                        return res;
+                    }
                     if (t == entry_.end()) {
                         throw "call to unresolved symbol " + a;
                     }

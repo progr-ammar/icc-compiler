@@ -45,14 +45,16 @@ LIB_SRCS := src/lexer.cpp src/lex_writer.cpp src/lex_reader.cpp \
             src/ir_schema.cpp src/ir_writer.cpp src/ir_reader.cpp \
             src/ir_builder.cpp \
             src/asm_schema.cpp src/asm_writer.cpp src/asm_reader.cpp src/codegen1.cpp \
-            src/codegen2.cpp src/optimizer1.cpp src/optimizer2.cpp
+            src/codegen2.cpp src/optimizer1.cpp src/optimizer2.cpp \
+            src/linker.cpp
 LIB_OBJS := $(LIB_SRCS:src/%.cpp=$(OBJDIR)/%.o)
 MAIN_OBJ := $(OBJDIR)/main.o
 
 UNIT_TESTS := test_lexer test_lex_writer test_lex_reader test_parser \
               test_sym_writer test_sym_reader test_semantic \
               test_ir_writer test_ir_reader test_ir_builder \
-              test_asm_io test_codegen1 test_codegen2 test_optimizer1 test_optimizer2
+              test_asm_io test_codegen1 test_codegen2 test_optimizer1 test_optimizer2 \
+              test_linker
 UNIT_BINS  := $(UNIT_TESTS:%=$(BUILD)/%$(EXE))
 INTEG_BIN  := $(BUILD)/test_integration$(EXE)
 
@@ -61,6 +63,9 @@ FIXTURES := tests/fixtures/min_return.citu tests/fixtures/computeHalf.citu tests
 MULTI    := tests/fixtures/multi_lib.citu tests/fixtures/multi_app.citu
 NEGDIR   := $(OUTDIR)/negative
 STOPDIR  := $(OUTDIR)/stop_after
+LINKDIR  := $(OUTDIR)/link dir
+NATDIR   := $(OUTDIR)/native exe
+PROGRAMS := $(SAMPLES) tests/fixtures/min_return.citu
 
 .PHONY: all tests test integration check clean
 
@@ -100,6 +105,9 @@ integration: $(ICC) $(INTEG_BIN)
 	@for f in $(SAMPLES) $(FIXTURES); do ./$(ICC) -d $(OUTDIR) $$f || exit 1; done
 	@echo ">>> icc: one two-file program (multi_app imports multi_lib.sym)"
 	./$(ICC) -d $(OUTDIR) $(MULTI)
+	@echo ">>> icc --stop-after link: every program with a main (no external tools needed)"
+	@for f in $(PROGRAMS); do ./$(ICC) --stop-after link -d $(OUTDIR) $$f || exit 1; done
+	./$(ICC) --stop-after link -d $(OUTDIR) -o multi $(MULTI)
 	./$(INTEG_BIN) $(OUTDIR)
 	@echo ""; echo ">>> CLI negative checks"
 	@./$(ICC) -q -d $(NEGDIR) tests/fixtures/bad_lexical.citu; s=$$?; \
@@ -196,12 +204,72 @@ integration: $(ICC) $(INTEG_BIN)
 	  if [ $$s -eq 2 ]; then echo "  OK: no input -> exit 2"; else echo "  FAIL: no-input exit=$$s"; exit 1; fi
 	@./$(ICC) -q examples/../README.md 2>/dev/null; s=$$?; \
 	  if [ $$s -eq 2 ]; then echo "  OK: non-.citu input refused -> exit 2"; else echo "  FAIL: non-citu exit=$$s"; exit 1; fi
-	@echo ""; echo ">>> Optional sanity check: nasm -f win32 on every .cg1.asm, .cg2.asm and .opt2.asm (assembly only, no linking)"
+	@echo ""; echo ">>> CLI link checks (Phase 8)"
+	@mkdir -p "$(LINKDIR)"; ./$(ICC) -q --stop-after link -d "$(LINKDIR)" -o "$(LINKDIR)/min app.exe" tests/fixtures/min_return.citu; s=$$?; \
+	  if [ $$s -eq 0 ] && cmp -s "$(LINKDIR)/min app.linked.asm" tests/golden/min_return.linked.asm && \
+	  [ ! -f "$(LINKDIR)/min app.linked.asm.tmp" ] && [ ! -f "$(LINKDIR)/min app.obj" ] && [ ! -f "$(LINKDIR)/min app.exe" ]; then \
+	  echo "  OK: --stop-after link -o 'link dir/min app.exe' -> golden .linked.asm, no .obj/.exe"; \
+	  else echo "  FAIL: link to a path with spaces exit=$$s"; exit 1; fi
+	@./$(ICC) -q --stop-after link -d "$(LINKDIR)" -o bare tests/fixtures/min_return.citu; s=$$?; \
+	  if [ $$s -eq 0 ] && cmp -s "$(LINKDIR)/bare.linked.asm" tests/golden/min_return.linked.asm; then \
+	  echo "  OK: a bare -o name is placed in the -d directory"; else echo "  FAIL: bare -o exit=$$s"; exit 1; fi
+	@./$(ICC) -q --stop-after link -d "$(LINKDIR)" tests/fixtures/min_return.citu examples/prog1_geometry.citu 2>"$(LINKDIR)/multi_main.err"; s=$$?; \
+	  if [ $$s -eq 1 ] && grep -q "LINKER_ERROR_MULTIPLE_MAIN" "$(LINKDIR)/multi_main.err" && \
+	  [ "$$(head -c 25 "$(LINKDIR)/min_return.linked.asm" 2>/dev/null)" != "; @FORMAT | ICC_LINKED_AS" ]; then \
+	  echo "  OK: without -o the program is named after the first input; two mains -> LINKER_ERROR_MULTIPLE_MAIN, exit 1"; \
+	  else echo "  FAIL: multiple main exit=$$s"; cat "$(LINKDIR)/multi_main.err"; exit 1; fi
+	@printf "OLD LINKED\n" > "$(LINKDIR)/lib only.linked.asm"; \
+	  ./$(ICC) -q --stop-after link -d "$(LINKDIR)" -o "$(LINKDIR)/lib only" tests/fixtures/computeHalf.citu 2>"$(LINKDIR)/missing.err"; s=$$?; \
+	  if [ $$s -eq 1 ] && grep -q "LINKER_ERROR_MISSING_MAIN" "$(LINKDIR)/missing.err" && \
+	  grep -q "lib only.linked.asm' from an earlier run" "$(LINKDIR)/missing.err" && \
+	  [ "$$(cat "$(LINKDIR)/lib only.linked.asm")" = "OLD LINKED" ] && [ ! -f "$(LINKDIR)/lib only.linked.asm.tmp" ]; then \
+	  echo "  OK: LINKER_ERROR_MISSING_MAIN -> exit 1, the earlier .linked.asm is kept with a note"; \
+	  else echo "  FAIL: missing main exit=$$s"; cat "$(LINKDIR)/missing.err"; exit 1; fi
+	@printf "OLD EXE\n" > "$(LINKDIR)/bad sema.exe"; \
+	  ./$(ICC) -q -d "$(LINKDIR)" -o "$(LINKDIR)/bad sema.exe" tests/fixtures/bad_semantic.citu 2>"$(LINKDIR)/sema.err"; s=$$?; \
+	  if [ $$s -eq 1 ] && grep -q "was not linked" "$(LINKDIR)/sema.err" && [ "$$(cat "$(LINKDIR)/bad sema.exe")" = "OLD EXE" ] && \
+	  grep -q "bad sema.exe' from an earlier run" "$(LINKDIR)/sema.err" && [ ! -f "$(LINKDIR)/bad sema.linked.asm" ]; then \
+	  echo "  OK: a compile error -> exit 1, nothing linked, the earlier .exe is kept with a note"; \
+	  else echo "  FAIL: compile error with -o exit=$$s"; cat "$(LINKDIR)/sema.err"; exit 1; fi
+	@./$(ICC) -q --stop-after opt2 -o x.exe tests/fixtures/min_return.citu 2>/dev/null; s=$$?; \
+	  if [ $$s -eq 2 ]; then echo "  OK: -o with --stop-after opt2 -> exit 2"; else echo "  FAIL: -o/opt2 exit=$$s"; exit 1; fi
+	@./$(ICC) -q tests/fixtures/min_return.citu -o 2>/dev/null; s=$$?; \
+	  if [ $$s -eq 2 ]; then echo "  OK: -o without a path -> exit 2"; else echo "  FAIL: bare -o exit=$$s"; exit 1; fi
+	@d="$(OUTDIR)/no tools"; mkdir -p "$$d"; cp $(ICC) "$$d/"; gxx=$$(command -v $(CXX) 2>/dev/null); \
+	  if [ -n "$$gxx" ]; then for l in libstdc++-6.dll libgcc_s_dw2-1.dll libgcc_s_seh-1.dll libgcc_s_sjlj-1.dll libwinpthread-1.dll; do \
+	  [ -f "$$(dirname "$$gxx")/$$l" ] && cp "$$(dirname "$$gxx")/$$l" "$$d/"; done; fi; \
+	  PATH="$$PWD/$$d:/c/Windows/System32" "$$d/icc$(EXE)" -q -d "$$d" -o "$$d/app.exe" tests/fixtures/min_return.citu 2>"$$d/tool.err"; s=$$?; \
+	  if [ $$s -eq 3 ] && grep -q "'nasm' was not found on PATH" "$$d/tool.err" && [ -f "$$d/app.linked.asm" ] && \
+	  [ ! -f "$$d/app.obj" ] && [ ! -f "$$d/app.exe" ]; then echo "  OK: nasm missing -> exit 3 with a diagnostic, .linked.asm kept"; \
+	  elif [ $$s -eq 127 ]; then echo "  SKIP: icc cannot start without its runtime DLLs on this PATH"; \
+	  else echo "  FAIL: tool-missing exit=$$s"; cat "$$d/tool.err"; exit 1; fi
+	@echo ""; echo ">>> Optional sanity check: nasm -f win32 on every .cg1.asm, .cg2.asm, .opt2.asm and .linked.asm"
 	@if command -v nasm >/dev/null 2>&1; then status=0; \
-	  for f in $(OUTDIR)/*.cg1.asm $(OUTDIR)/*.cg2.asm $(OUTDIR)/*.opt2.asm; do out=$$(nasm -f win32 "$$f" -o "$$f.obj" 2>&1); s=$$?; \
+	  for f in $(OUTDIR)/*.cg1.asm $(OUTDIR)/*.cg2.asm $(OUTDIR)/*.opt2.asm $(OUTDIR)/*.linked.asm; do out=$$(nasm -f win32 "$$f" -o "$$f.obj" 2>&1); s=$$?; \
 	  if [ $$s -eq 0 ] && [ -z "$$out" ]; then echo "  OK: nasm -f win32 $$(basename $$f)"; \
 	  else echo "  FAIL: nasm -f win32 $$(basename $$f) exit=$$s $$out"; status=1; fi; done; exit $$status; \
 	  else echo "  SKIP: nasm not found on PATH"; fi
+	@echo ""; echo ">>> Optional native check: icc -o builds PE32 executables (nasm + gcc) and their exit codes"
+	@if command -v nasm >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1; then status=0; mkdir -p "$(NATDIR)"; \
+	  for spec in "min_return:0:tests/fixtures/min_return.citu" "prog1_geometry:100:examples/prog1_geometry.citu" \
+	              "prog2_payroll:0:examples/prog2_payroll.citu" "prog3_grades:143:examples/prog3_grades.citu" \
+	              "multi app:7:tests/fixtures/multi_lib.citu tests/fixtures/multi_app.citu"; do \
+	  name=$${spec%%:*}; rest=$${spec#*:}; want=$${rest%%:*}; srcs=$${rest#*:}; \
+	  ./$(ICC) -q -d "$(NATDIR)" -o "$(NATDIR)/$$name.exe" $$srcs; s=$$?; \
+	  if [ $$s -ne 0 ] || [ ! -f "$(NATDIR)/$$name.obj" ] || [ ! -f "$(NATDIR)/$$name.exe" ] || \
+	     [ -f "$(NATDIR)/$$name.tmp.obj" ] || [ -f "$(NATDIR)/$$name.tmp.exe" ]; then \
+	    echo "  FAIL: icc -o '$$name.exe' exit=$$s"; status=1; continue; fi; \
+	  "./$(NATDIR)/$$name.exe"; got=$$?; \
+	  if [ $$got -eq $$want ]; then echo "  OK: $$name.exe exits with $$got"; \
+	  else echo "  FAIL: $$name.exe exits with $$got, expected $$want"; status=1; fi; done; \
+	  if objdump -f "$(NATDIR)/min_return.exe" 2>/dev/null | grep -q "pei-i386"; then echo "  OK: min_return.exe is pei-i386 (PE32)"; \
+	  else echo "  FAIL: min_return.exe is not pei-i386"; status=1; fi; \
+	  cp "$(NATDIR)/min_return.exe" "$(NATDIR)/keep.exe"; \
+	  ./$(ICC) -q -d "$(NATDIR)" -o "$(NATDIR)/keep.exe" tests/fixtures/computeHalf.citu 2>/dev/null; s=$$?; \
+	  if [ $$s -eq 1 ] && cmp -s "$(NATDIR)/keep.exe" "$(NATDIR)/min_return.exe"; then \
+	  echo "  OK: LINKER_ERROR with -o keeps the earlier .exe unchanged"; else echo "  FAIL: stale .exe exit=$$s"; status=1; fi; \
+	  exit $$status; \
+	  else echo "  SKIP: nasm or gcc not found on PATH (native PE32 build not checked)"; fi
 	@echo ""; echo "INTEGRATION PASSED"
 
 check: test integration

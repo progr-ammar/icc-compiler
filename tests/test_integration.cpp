@@ -16,6 +16,7 @@
 // SemanticAnalyzer, IrBuilder, CodeGen1 and CodeGen2 runs.
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -33,6 +34,7 @@
 #include "optimizer2.h"
 #include "ir_schema.h"
 #include "asm.h"
+#include "asm_emulator.h"
 #include "asm_reader.h"
 #include "asm_schema.h"
 #include "codegen1.h"
@@ -515,6 +517,64 @@ void verifyGolden(const std::string& produced, const std::string& golden) {
     std::cout << "--- golden " << golden << ": " << (same ? "OK" : "MISMATCH") << "\n";
 }
 
+// Phase 8: <name>.linked.asm written by `icc --stop-after link`, re-read through
+// AsmReader (full Section 5.6-C validation), executed from _start by the emulator and
+// compared with the modules' own .opt2.asm
+void verifyLinked(const std::string& outDir, const std::string& name, const std::vector<std::string>& stems,
+                  uint32_t exitCode) {
+    const std::string path = outDir + "/" + name + ".linked.asm";
+    AsmReader reader;
+    const bool ok = reader.read(path);
+    check(ok, "AsmReader accepts " + path + " (" + reader.getErrorMessage() + ")");
+    if (!ok) {
+        return;
+    }
+    const AsmModule& linked = reader.getModule();
+    checkEq(linked.format, std::string("ICC_LINKED_ASM"), path + ": tag");
+    std::string sources;
+    std::vector<AsmModule> mods;
+    for (const std::string& stem : stems) {
+        AsmReader r;
+        check(r.read(outDir + "/" + stem + ".opt2.asm"), "AsmReader accepts " + stem + ".opt2.asm");
+        mods.push_back(r.getModule());
+        sources += (sources.empty() ? "" : ",") + r.getModule().source;
+    }
+    checkEq(linked.source, sources, path + ": @SOURCE lists every module in order");
+    std::size_t ins = 0;
+    std::size_t temps = 0;
+    for (const AsmModule& m : mods) {
+        for (const AsmRecord& r : m.records) ins += (r.recKind == "INS") ? 1 : 0;
+        temps += m.memTemps.size();
+    }
+    std::size_t linkedIns = 0;
+    for (const AsmRecord& r : linked.records) {
+        linkedIns += (r.recKind == "INS") ? 1 : 0;
+        if (r.recKind == "LBL" && r.field2 == "BRANCH_TARGET") {
+            check(r.field1.size() > 3 && r.field1[0] == 'M', path + ": branch label " + r.field1 + " is module-prefixed");
+        }
+    }
+    checkEq(linkedIns, ins + 3, path + ": every module instruction kept, plus the 3 of _start");
+    checkEq(linked.memTemps.size(), temps, path + ": @MEM_TEMP lines copied");
+    std::vector<std::string> head;
+    for (std::size_t i = 0; i < 3 && i < linked.records.size(); ++i) head.push_back(linked.records[i].nasmText);
+    check(head == (std::vector<std::string>{"section .text", "extern _ExitProcess@4", "global _start"}),
+          path + ": header starts section / extern _ExitProcess@4 / global _start");
+    asmemu::Machine run({&linked});
+    const asmemu::Result r = run.call("_start", {});
+    check(r.ok && r.exited, path + ": _start runs to _ExitProcess@4 (" + r.error + ")");
+    checkEq(r.eax, exitCode, path + ": process exit code");
+    std::vector<const AsmModule*> ptrs;
+    for (const AsmModule& m : mods) ptrs.push_back(&m);
+    asmemu::Machine unlinked(ptrs);
+    asmemu::Machine merged({&linked});
+    const asmemu::Result a = unlinked.call("main", {});
+    const asmemu::Result b = merged.call("main", {});
+    check(a.ok && b.ok && a.eax == b.eax && a.steps == b.steps && a.memOps == b.memOps,
+          path + ": linked main runs exactly like the .opt2.asm main");
+    std::cout << "--- linked " << name << ".linked.asm: " << linked.records.size() << " records, _start exit code "
+              << r.eax << "\n";
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -523,7 +583,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     const std::string outDir = argv[1];
-    std::cout << "=== ICC Phase 2-5 Integration Verification (CLI output in '" << outDir << "') ===\n";
+    std::cout << "=== ICC Phase 2-8 Integration Verification (CLI output in '" << outDir << "') ===\n";
 
     const std::vector<Sample> samples = {
         {"examples/prog1_geometry.citu", "prog1_geometry", 122, 84,
@@ -551,6 +611,13 @@ int main(int argc, char** argv) {
     verifyGolden(outDir + "/computeHalf.cg2.asm", "tests/golden/computeHalf.cg2.asm");
     verifyGolden(outDir + "/computeHalf.opt2.asm", "tests/golden/computeHalf.opt2.asm");
     verifyMultiFile(outDir);
+
+    verifyGolden(outDir + "/min_return.linked.asm", "tests/golden/min_return.linked.asm");
+    verifyLinked(outDir, "min_return", {"min_return"}, 0);
+    verifyLinked(outDir, "prog1_geometry", {"prog1_geometry"}, 100);
+    verifyLinked(outDir, "prog2_payroll", {"prog2_payroll"}, 0);
+    verifyLinked(outDir, "prog3_grades", {"prog3_grades"}, 143);
+    verifyLinked(outDir, "multi", {"multi_lib", "multi_app"}, 7);
 
     std::cout << "\n=== Summary: " << (g_checks - g_failures) << " checks passed, "
               << g_failures << " failed, " << g_checks << " total ===\n";
